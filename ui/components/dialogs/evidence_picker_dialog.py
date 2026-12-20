@@ -6,43 +6,20 @@ Evidence Picker Dialog — select existing evidence documents to link to a claim
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QFrame, QGraphicsDropShadowEffect,
-    QScrollArea, QWidget, QCheckBox, QSizePolicy
+    QScrollArea, QWidget, QCheckBox
 )
 from PyQt5.QtCore import Qt, QSize, QTimer
-from PyQt5.QtGui import QColor, QIcon, QPixmap, QFontMetrics
+from PyQt5.QtGui import QColor, QIcon, QPixmap
 
 from ui.design_system import Colors, ScreenScale
 from ui.font_utils import create_font, FontManager
 from utils.logger import get_logger
+from services.evidence_files import LOST, NO_FILE, evidence_display_name, has_no_file
 from services.translation_manager import tr, get_layout_direction
+from ui.components.elided_label import ElidedLabel
+from ui.components.evidence_file_state import check_files_in_background, make_broken_icon
 
 logger = get_logger(__name__)
-
-
-class _ElidedLabel(QLabel):
-    """Single-line label that truncates long text with an ellipsis in the
-    middle (keeping the file extension visible) and shows the full text as a
-    tooltip. Prevents long file names from forcing a horizontal scrollbar."""
-
-    def __init__(self, text: str = "", parent=None):
-        super().__init__(parent)
-        self._full_text = text
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.setText(text)
-
-    def setText(self, text: str):
-        self._full_text = text or ""
-        self.setToolTip(self._full_text)
-        self._elide()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._elide()
-
-    def _elide(self):
-        fm = QFontMetrics(self.font())
-        elided = fm.elidedText(self._full_text, Qt.ElideMiddle, max(self.width(), 0))
-        super().setText(elided)
 
 
 class EvidencePickerDialog(QDialog):
@@ -53,6 +30,7 @@ class EvidencePickerDialog(QDialog):
         self._available = available_evidences or []
         self._already_linked = already_linked_ids or set()
         self._checkboxes = []  # list of (checkbox, evidence_id, evidence_data)
+        self._view_btns = {}  # evidence_id -> view button
         self._selected_ids = []
 
         self.setModal(True)
@@ -65,6 +43,12 @@ class EvidencePickerDialog(QDialog):
         self.setStyleSheet("QDialog { background-color: transparent; }")
 
         self._setup_ui()
+        check_files_in_background(
+            self,
+            [(eid, ev.get("originalFileName") or ev.get("fileName") or "")
+             for _, eid, ev in self._checkboxes if eid in self._view_btns],
+            lambda lost: [self._mark_broken(eid, LOST) for eid in lost],
+        )
 
     def _setup_ui(self):
         self.setLayoutDirection(get_layout_direction())
@@ -237,7 +221,7 @@ class EvidencePickerDialog(QDialog):
         info_layout = QVBoxLayout()
         info_layout.setSpacing(2)
 
-        name_label = _ElidedLabel(file_name)
+        name_label = ElidedLabel(evidence_display_name(file_name))
         name_label.setFont(create_font(size=12, weight=FontManager.WEIGHT_MEDIUM))
         name_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY};")
         info_layout.addWidget(name_label)
@@ -255,6 +239,10 @@ class EvidencePickerDialog(QDialog):
 
         row_layout.addLayout(info_layout, 1)
 
+        if has_no_file(ev):
+            row_layout.addWidget(make_broken_icon(ScreenScale.h(32), NO_FILE))
+            return row
+
         # File extension badge
         ext = file_name.rsplit(".", 1)[-1].upper() if "." in file_name else ""
         if ext:
@@ -270,9 +258,19 @@ class EvidencePickerDialog(QDialog):
                 f"color: white; background-color: {bg}; border-radius: 4px;")
             row_layout.addWidget(ext_badge)
 
-        row_layout.addWidget(self._make_view_btn(ev_id, file_name))
+        self._view_btns[ev_id] = self._make_view_btn(ev_id, file_name)
+        row_layout.addWidget(self._view_btns[ev_id])
 
         return row
+
+    def _mark_broken(self, ev_id: str, problem: str):
+        """Swap the view button for the broken-file icon."""
+        btn = self._view_btns.pop(ev_id, None)
+        if btn is None:
+            return
+        btn.parentWidget().layout().replaceWidget(
+            btn, make_broken_icon(ScreenScale.h(32), problem))
+        btn.deleteLater()
 
     def _make_view_btn(self, ev_id: str, file_name: str) -> QPushButton:
         import os
@@ -312,7 +310,9 @@ class EvidencePickerDialog(QDialog):
 
         btn.clicked.connect(
             lambda _checked=False, eid=ev_id, fn=file_name:
-                download_and_open_evidence(self, eid, fn)
+                download_and_open_evidence(
+                    self, eid, fn,
+                    on_problem=lambda problem: self._mark_broken(eid, problem))
         )
         return btn
 

@@ -39,12 +39,14 @@ from ui.wizards.office_survey.wizard_styles import (
 )
 from ui.style_manager import StyleManager
 from ui.font_utils import FontManager, create_font
+from ui.components.evidence_file_state import make_broken_icon, make_problem_label
 from ui.components.icon import Icon
 from ui.components.logo import LogoWidget
 from ui.components.toast import Toast
 from utils.logger import get_logger
 from services.api_client import get_api_client
 from services.api_worker import ApiWorker
+from services.evidence_files import NO_FILE, fetch_evidence_file, has_no_file
 from services.translation_manager import tr, get_layout_direction
 from services.error_mapper import map_exception
 from services.exceptions import humanize_exception, log_exception
@@ -907,6 +909,7 @@ class ReviewStep(BaseStep):
                             '_selected_existing': True,
                             '_server_existing': True,
                             '_display_name': ev.get('originalFileName') or ev.get('OriginalFileName') or ev_id,
+                            '_no_file': has_no_file(ev),
                         })
                     if entries:
                         person['_relation_uploaded_files'] = entries
@@ -1287,13 +1290,15 @@ class ReviewStep(BaseStep):
         # Resolve a local file: in-session uploads carry a path; server
         # evidences are downloaded (cached) so they preview inline too.
         path = entry.get("path") or ""
-        if (not path or not _os.path.exists(path)) and entry.get("evidence_id"):
+        problem = None
+        if (not path or not _os.path.exists(path)) and entry.get("_no_file"):
+            path, problem = "", NO_FILE
+        elif (not path or not _os.path.exists(path)) and entry.get("evidence_id"):
             try:
-                from utils.helpers import download_evidence_file
-                path = download_evidence_file(
+                path, problem = fetch_evidence_file(
                     entry["evidence_id"],
                     entry.get("_display_name") or entry["evidence_id"],
-                ) or ""
+                )
             except Exception as e:
                 logger.warning(
                     f"Review: could not download evidence {entry.get('evidence_id')}: {e}"
@@ -1302,6 +1307,13 @@ class ReviewStep(BaseStep):
 
         if path and _os.path.exists(path):
             v.addWidget(self._review_doc_preview(path))
+        elif problem:
+            broken = QHBoxLayout()
+            broken.setSpacing(ScreenScale.w(8))
+            broken.addWidget(make_broken_icon(ScreenScale.h(44), problem))
+            broken.addWidget(make_problem_label(problem, FontManager.SIZE_BODY))
+            broken.addStretch(1)
+            v.addLayout(broken)
 
         return wrap
 

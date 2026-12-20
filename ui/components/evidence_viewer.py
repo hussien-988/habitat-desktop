@@ -9,7 +9,7 @@ error toast if the download/open fails.
 
 import os
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
 from PyQt5.QtCore import QObject, Qt, pyqtSignal, QUrl
 from PyQt5.QtGui import QDesktopServices
@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import QWidget
 
 from ui.components.toast import Toast
 from services.translation_manager import tr
-from utils.helpers import download_evidence_file
+from services.evidence_files import fetch_evidence_file
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -26,11 +26,12 @@ logger = get_logger(__name__)
 class _EvidenceOpener(QObject):
     """Per-call helper. Downloads on a worker thread, opens on the UI thread."""
 
-    _completed = pyqtSignal(object)
+    _completed = pyqtSignal(object, object)  # local path, file problem
 
-    def __init__(self, parent: QWidget):
+    def __init__(self, parent: QWidget, on_problem: Optional[Callable[[str], None]] = None):
         super().__init__(parent)
         self._parent_widget = parent
+        self._on_problem = on_problem
         self._completed.connect(self._on_completed, Qt.QueuedConnection)
 
     def start(self, evidence_id: str, file_name: str) -> None:
@@ -40,16 +41,21 @@ class _EvidenceOpener(QObject):
 
         def _worker():
             try:
-                local = download_evidence_file(evidence_id, file_name or evidence_id)
+                local, problem = fetch_evidence_file(evidence_id, file_name or evidence_id)
             except Exception as exc:
                 logger.error(f"Evidence download error for {evidence_id}: {exc}")
-                local = None
-            self._completed.emit(local)
+                local, problem = None, None
+            self._completed.emit(local, problem)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_completed(self, local_path: Optional[str]) -> None:
+    def _on_completed(self, local_path: Optional[str], problem: Optional[str]) -> None:
         try:
+            if problem:
+                self._show_error(tr(f"evidence_file.tooltip_{problem}"))
+                if self._on_problem:
+                    self._on_problem(problem)
+                return
             if not local_path or not os.path.exists(local_path):
                 self._show_error()
                 return
@@ -62,11 +68,11 @@ class _EvidenceOpener(QObject):
         finally:
             self.deleteLater()
 
-    def _show_error(self) -> None:
+    def _show_error(self, message: str = "") -> None:
         try:
             Toast.show_toast(
                 self._parent_widget,
-                tr("page.claim_details.cannot_download"),
+                message or tr("page.claim_details.cannot_download"),
                 Toast.ERROR,
                 duration=6000,
             )
@@ -75,12 +81,15 @@ class _EvidenceOpener(QObject):
 
 
 def download_and_open_evidence(
-    parent: QWidget, evidence_id: str, file_name: str
+    parent: QWidget, evidence_id: str, file_name: str,
+    on_problem: Optional[Callable[[str], None]] = None,
 ) -> None:
     """Download an evidence file in the background and open it on success.
 
     Shows a "downloading" toast immediately and an error toast if the file
-    cannot be downloaded or opened. Safe to call from the UI thread.
+    cannot be downloaded or opened. ``on_problem`` is called with the problem
+    (see services.evidence_files) when the file itself is gone or damaged, so
+    the caller can mark the document. Safe to call from the UI thread.
     """
     if not evidence_id:
         Toast.show_toast(
@@ -88,4 +97,4 @@ def download_and_open_evidence(
             Toast.ERROR, duration=6000,
         )
         return
-    _EvidenceOpener(parent).start(evidence_id, file_name)
+    _EvidenceOpener(parent, on_problem).start(evidence_id, file_name)
