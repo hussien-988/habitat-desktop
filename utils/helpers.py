@@ -305,17 +305,24 @@ def download_static_file(file_path_val: str, file_name: str) -> Optional[str]:
     return None
 
 
+def cached_evidence_path(evidence_id: str, file_name: str) -> str:
+    """Where download_evidence_file keeps its local copy of an evidence."""
+    import os, tempfile
+    safe_name = sanitize_filename(file_name) if file_name else evidence_id
+    return os.path.join(
+        tempfile.gettempdir(), "trrcms_evidence", f"{evidence_id}_{safe_name}"
+    )
+
+
 def download_evidence_file(evidence_id: str, file_name: str) -> Optional[str]:
     """Download evidence file to temp dir using multiple strategies. Returns local path or None."""
     if not evidence_id:
         return None
-    import os, tempfile, logging
+    import os, logging
     _logger = logging.getLogger(__name__)
 
-    cache_dir = os.path.join(tempfile.gettempdir(), "trrcms_evidence")
-    os.makedirs(cache_dir, exist_ok=True)
-    safe_name = sanitize_filename(file_name) if file_name else evidence_id
-    save_path = os.path.join(cache_dir, f"{evidence_id}_{safe_name}")
+    save_path = cached_evidence_path(evidence_id, file_name)
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
     if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
         return save_path

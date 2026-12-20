@@ -8,6 +8,7 @@ import math
 import time
 
 from utils.logger import get_logger
+from PyQt5 import sip
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QFrame, QScrollArea, QLineEdit,
@@ -27,6 +28,10 @@ from PyQt5.QtGui import (
 from ui.design_system import Colors, PageDimensions, ScreenScale
 from ui.font_utils import create_font, FontManager
 from ui.style_manager import StyleManager
+from ui.components.dimmed_popup import POPUP_BORDER, exec_dimmed
+from ui.components.evidence_file_state import (
+    check_files_in_background, make_broken_icon, make_problem_label,
+)
 from ui.components.icon import Icon
 from ui.components.logo import LogoWidget
 from ui.components.toast import Toast
@@ -38,6 +43,9 @@ from services.display_mappings import (
     get_evidence_type_options,
 )
 from services.api_worker import ApiWorker
+from services.evidence_files import (
+    LOST, NO_FILE, evidence_display_name, has_no_file, problem_tooltip,
+)
 
 logger = get_logger(__name__)
 
@@ -483,6 +491,8 @@ class ClaimDetailsPage(QWidget):
         self._building_data = {}
         self._survey_id = None
         self._evidences = []
+        self._file_problems = {}  # evidence id -> problem found after loading
+        self._evidence_rows = {}  # evidence id -> (row widget, evidence)
         self._claim_id = None
         self._is_editing = False
         self._save_in_flight = False
@@ -735,6 +745,7 @@ class ClaimDetailsPage(QWidget):
             self._survey_id = data.get("survey_id")
             self._survey_ref_code = data.get("survey_ref_code", "")
             self._evidences = data.get("evidences") or []
+            self._file_problems = {}
             self._claim_id = self._claim_data.get("id") or self._claim_data.get("claimId", "")
 
             self._failed_sections = []
@@ -744,6 +755,7 @@ class ClaimDetailsPage(QWidget):
             self._populate_relation_card()
             self._populate_status_card()
             self._update_edit_visibility()
+            self._check_evidence_files()
 
             if self._failed_sections:
                 sections_text = "، ".join(self._failed_sections)
@@ -1147,8 +1159,11 @@ class ClaimDetailsPage(QWidget):
                     rows_layout = QVBoxLayout(rows_container)
                     rows_layout.setContentsMargins(0, 0, 0, 0)
                     rows_layout.setSpacing(6)
+                    self._evidence_rows = {}
                     for ev in active_evidences:
-                        rows_layout.addWidget(self._create_evidence_row(ev))
+                        row = self._create_evidence_row(ev)
+                        self._evidence_rows[str(ev.get("id") or ev.get("evidenceId") or "")] = (row, ev)
+                        rows_layout.addWidget(row)
                     self._relation_content.addWidget(rows_container)
 
                 if self._pending_uploads or self._pending_links:
@@ -1253,6 +1268,7 @@ class ClaimDetailsPage(QWidget):
             or evidence.get("referenceNumber")
             or ""
         )
+        problem = NO_FILE if has_no_file(evidence) else self._file_problems.get(ev_id)
 
         row = QFrame()
         row.setStyleSheet("""
@@ -1271,13 +1287,16 @@ class ClaimDetailsPage(QWidget):
         content_lay.setContentsMargins(10, 4, 10, 4)
         content_lay.setSpacing(18)
 
-        icon_lbl = QLabel()
-        icon_lbl.setFixedSize(ScreenScale.w(22), ScreenScale.h(22))
-        icon_lbl.setStyleSheet("border: none; background: transparent;")
-        self._set_file_type_icon(icon_lbl, file_name)
+        if problem:
+            icon_lbl = make_broken_icon(ScreenScale.h(26), problem)
+        else:
+            icon_lbl = QLabel()
+            icon_lbl.setFixedSize(ScreenScale.w(22), ScreenScale.h(22))
+            icon_lbl.setStyleSheet("border: none; background: transparent;")
+            self._set_file_type_icon(icon_lbl, file_name)
         content_lay.addWidget(icon_lbl, 0, Qt.AlignVCenter)
 
-        display_file_name = file_name
+        display_file_name = evidence_display_name(file_name)
         if len(display_file_name) > 35:
             display_file_name = display_file_name[:16] + "..." + display_file_name[-16:]
 
@@ -1297,9 +1316,11 @@ class ClaimDetailsPage(QWidget):
                 border-radius: 4px;
             }}
         """)
-        name_lbl.setToolTip(file_name)
+        name_lbl.setToolTip(problem_tooltip(problem) if problem else file_name)
         name_lbl.setMaximumWidth(ScreenScale.w(260))
         content_lay.addWidget(name_lbl, 0, Qt.AlignVCenter)
+        if problem:
+            content_lay.addWidget(make_problem_label(problem), 0, Qt.AlignVCenter)
 
         if issue_date:
             date_lbl = QLabel(f"{tr('page.claims.issue_date')}: {issue_date}")
@@ -1337,7 +1358,7 @@ class ClaimDetailsPage(QWidget):
             del_btn.clicked.connect(lambda _, eid=ev_id: self._on_delete_evidence(eid))
             outer_lay.addWidget(del_btn, 0, Qt.AlignVCenter)
             outer_lay.addSpacing(8)
-        elif ev_id:
+        elif ev_id and not problem:
             row.setCursor(Qt.PointingHandCursor)
             def _on_click(event, eid=ev_id, fn=file_name, page=self):
                 page._download_and_open_evidence(eid, fn)
@@ -1510,7 +1531,32 @@ class ClaimDetailsPage(QWidget):
 
     def _download_and_open_evidence(self, evidence_id, file_name):
         from ui.components.evidence_viewer import download_and_open_evidence
-        download_and_open_evidence(self, evidence_id, file_name)
+        download_and_open_evidence(
+            self, evidence_id, file_name,
+            on_problem=lambda problem: self._mark_evidence_files([evidence_id], problem),
+        )
+
+    def _check_evidence_files(self):
+        """Find evidences whose file the server lost, without holding up the page."""
+        check_files_in_background(
+            self,
+            [(str(ev.get("id") or ev.get("evidenceId") or ""),
+              ev.get("fileName") or ev.get("originalFileName") or "")
+             for ev in self._evidences if not has_no_file(ev)],
+            lambda lost: self._mark_evidence_files(lost, LOST),
+        )
+
+    def _mark_evidence_files(self, evidence_ids, problem):
+        """Redraw only the affected rows, so an edit in progress is untouched."""
+        for ev_id in evidence_ids:
+            self._file_problems[ev_id] = problem
+            row, evidence = self._evidence_rows.get(ev_id, (None, None))
+            if row is None or sip.isdeleted(row) or row.parentWidget() is None:
+                continue
+            new_row = self._create_evidence_row(evidence)
+            row.parentWidget().layout().replaceWidget(row, new_row)
+            row.deleteLater()
+            self._evidence_rows[ev_id] = (new_row, evidence)
 
     # -- Edit mode --
 
@@ -1768,11 +1814,12 @@ class ClaimDetailsPage(QWidget):
 
         container = QWidget(dlg)
         container.setObjectName("claim_evidence_meta_container")
-        container.setStyleSheet("""
-            QWidget#claim_evidence_meta_container {
+        container.setStyleSheet(f"""
+            QWidget#claim_evidence_meta_container {{
                 background-color: #FFFFFF;
+                border: {POPUP_BORDER};
                 border-radius: 12px;
-            }
+            }}
         """)
 
         shadow = QGraphicsDropShadowEffect()
@@ -2002,7 +2049,7 @@ class ClaimDetailsPage(QWidget):
         main_layout.setContentsMargins(outer_margin, outer_margin, outer_margin, outer_margin)
         main_layout.addWidget(container)
 
-        if dlg.exec_() != QDialog.Accepted:
+        if exec_dimmed(dlg, self) != QDialog.Accepted:
             return None
 
         y = year_combo.currentData()

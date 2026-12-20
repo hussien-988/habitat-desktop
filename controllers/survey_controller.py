@@ -529,6 +529,8 @@ class SurveyController:
                     # imported field package that left surveys.contact_person_id
                     # empty); the applicant step then links it before saving.
                     "survey_contact_person_id": contact_person_id or "",
+                    # For an obstructed survey this is the reason it could not be done
+                    "survey_notes": (detail.get("notes") or "").strip(),
                 },
                 "building": building_data,
                 "unit": unit_data,

@@ -564,6 +564,7 @@ class CaseDetailsPage(QWidget):
         self._header.print_clicked.connect(self._on_print_clicked)
         main_layout.addWidget(self._header)
         main_layout.addSpacing(16)
+        main_layout.addWidget(self._build_obstruction_banner())
 
         # Watermark scroll area — vertical scroll is enabled but only kicks in
         # when content (e.g. very large persons list) overflows; otherwise the
@@ -626,6 +627,76 @@ class CaseDetailsPage(QWidget):
 
         self._scroll.setWidget(self._scroll_content)
         main_layout.addWidget(self._scroll, 1)
+
+    # -- Obstruction banner --
+
+    def _build_obstruction_banner(self):
+        """Full-width notice above the cards saying why the survey is obstructed."""
+        # The wrapper carries the gap below the banner, so a hidden banner leaves none
+        self._obstruction_banner = QWidget()
+        self._obstruction_banner.setStyleSheet("background: transparent;")
+        wrap = QVBoxLayout(self._obstruction_banner)
+        wrap.setContentsMargins(0, 0, 0, 16)
+
+        box = QFrame()
+        box.setObjectName("obstructionBox")
+        box.setStyleSheet(
+            "QFrame#obstructionBox { background-color: #FFFBEB; "
+            "border: 1px solid #FCD34D; border-radius: 10px; }"
+        )
+        row = QHBoxLayout(box)
+        row.setContentsMargins(20, 14, 20, 14)
+        row.setSpacing(ScreenScale.w(14))
+
+        icon = QLabel("!")
+        icon.setFixedSize(ScreenScale.w(36), ScreenScale.w(36))
+        icon.setAlignment(Qt.AlignCenter)
+        icon.setFont(create_font(size=16, weight=FontManager.WEIGHT_BOLD))
+        icon.setStyleSheet(
+            f"background-color: #FEF3C7; color: #B45309; border: 1px solid #FCD34D; "
+            f"border-radius: {ScreenScale.w(36) // 2}px;"
+        )
+        row.addWidget(icon, 0, Qt.AlignTop)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(4)
+        self._obstruction_title = QLabel()
+        self._obstruction_title.setFont(
+            create_font(size=FontManager.WIZARD_STEP_TITLE, weight=FontManager.WEIGHT_BOLD))
+        self._obstruction_title.setStyleSheet("color: #B45309; background: transparent; border: none;")
+        self._obstruction_text = QLabel()
+        self._obstruction_text.setTextFormat(Qt.PlainText)
+        self._obstruction_text.setWordWrap(True)
+        self._obstruction_text.setFont(
+            create_font(size=FontManager.WIZARD_STEP_TITLE, weight=FontManager.WEIGHT_SEMIBOLD))
+        self._obstruction_text.setTextInteractionFlags(
+            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        text_col.addWidget(self._obstruction_title)
+        text_col.addWidget(self._obstruction_text)
+        row.addLayout(text_col, 1)
+
+        wrap.addWidget(box)
+        self._obstruction_banner.setVisible(False)
+        return self._obstruction_banner
+
+    def _populate_obstruction_banner(self):
+        ctx = self._context
+        is_obstructed = str(getattr(ctx, "status", "") or "").lower() in ("obstructed", "4")
+        self._obstruction_banner.setVisible(is_obstructed)
+        if not is_obstructed:
+            return
+
+        reason = ctx.get_data("survey_notes")
+        direction = get_layout_direction()
+        align = (Qt.AlignRight if direction == Qt.RightToLeft else Qt.AlignLeft) | Qt.AlignAbsolute
+        self._obstruction_banner.setLayoutDirection(direction)
+        for lbl in (self._obstruction_title, self._obstruction_text):
+            lbl.setAlignment(align | Qt.AlignVCenter)
+        self._obstruction_title.setText(tr("page.case_details.obstruction_reason"))
+        self._obstruction_text.setText(reason or tr("page.case_details.obstruction_reason_missing"))
+        color = Colors.WIZARD_TITLE if reason else Colors.TEXT_SECONDARY
+        self._obstruction_text.setStyleSheet(
+            f"color: {color}; background: transparent; border: none;")
 
     # -- Section header helper --
 
@@ -826,6 +897,7 @@ class CaseDetailsPage(QWidget):
 
     def _populate_all(self):
         self._populate_header()
+        self._populate_obstruction_banner()
         self._populate_survey_card()
         self._populate_building_card()
         self._populate_unit_card()

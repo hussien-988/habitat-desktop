@@ -25,6 +25,7 @@ from ui.wizards.office_survey.dialogs.person_dialog import PersonDialog
 from app.config import Config
 from controllers.claim_controller import split_relation_notes
 from services.api_client import get_api_client
+from services.evidence_files import has_no_file
 from services.exceptions import humanize_exception, log_exception
 from utils.logger import get_logger
 from ui.error_handler import ErrorHandler
@@ -1036,6 +1037,7 @@ class OccupancyClaimsStep(BaseStep):
                     # paths must NOT re-link it (would 400 "already linked").
                     '_server_existing': True,
                     '_display_name': (ev.get('originalFileName') or ev.get('OriginalFileName') or ev_id),
+                    '_no_file': has_no_file(ev),
                 })
 
         for person in self.context.persons:

@@ -24,6 +24,9 @@ from PyQt5.QtCore import QRegExp as QtRegExp
 from app.config import Config
 from services.validation_service import ValidationService
 from services.api_client import get_api_client
+from services.evidence_files import (
+    LOST, NO_FILE, evidence_display_name, evidence_short_label, has_no_file,
+)
 from services.translation_manager import tr, get_layout_direction, get_language
 from services.error_mapper import map_exception
 from services.exceptions import humanize_exception, log_exception
@@ -32,6 +35,11 @@ from services.display_mappings import (
     get_relationship_to_head_options,
     get_evidence_type_options,
     get_gender_options, get_nationality_options
+)
+from ui.components.dimmed_popup import POPUP_BORDER, exec_dimmed
+from ui.components.elided_label import ElidedLabel
+from ui.components.evidence_file_state import (
+    check_files_in_background, make_broken_icon, make_problem_label,
 )
 from ui.components.rtl_combo import RtlCombo, enable_searchable_combo
 from ui.components.centered_text_edit import CenteredTextEdit
@@ -102,6 +110,8 @@ class PersonDialog(QDialog):
         self._api_relation_id = None
         self._evidence_ids = {}       # {normalized_path: evidence_id} for ID files
         self._server_evidences = []   # List[EvidenceDto] from server on edit
+        self._file_problems = {}        # evidence id -> problem found with its file
+        self._checked_file_ids = set()  # evidences already asked about
         self._pending_id_replacements = []    # deferred evidence_ids for ID file replacement
         self._pending_rel_replacements = []   # deferred evidence_ids for tenure file replacement
         self._pending_rel_unlinks = []        # deferred evidence_ids to detach from the relation on save
@@ -1064,6 +1074,9 @@ class PersonDialog(QDialog):
 
         # Upload frame for relation documents
         self._rel_upload_frame = self._create_upload_frame(self._browse_relation_files, "rel_upload", button_text=tr("wizard.person_dialog.attach_document"))
+        # A fixed minimum lets the cards be squeezed under the attach row; without
+        # it the frame keeps the height of its content and the dialog scrolls
+        self._rel_upload_frame.setMinimumHeight(0)
         # Add "Choose Existing Document" link to the upload frame
         choose_btn = QPushButton(tr("wizard.person_dialog.choose_existing_doc"))
         choose_btn.setStyleSheet("""
@@ -1370,6 +1383,9 @@ class PersonDialog(QDialog):
         while layout.count():
             item = layout.takeAt(0)
             if item.widget():
+                # Cards built before exec_() are only deleted once the dialog
+                # closes, so hide them or they stay visible behind the new ones
+                item.widget().hide()
                 item.widget().deleteLater()
 
         if obj_name == "id_upload":
@@ -2197,6 +2213,7 @@ class PersonDialog(QDialog):
                 'issue_date': str(issue_date)[:10] if issue_date else '',
                 '_selected_existing': True,
                 '_display_name': display,
+                '_no_file': has_no_file(ev),
             })
 
         self._refresh_relation_thumbnails()
@@ -2217,6 +2234,9 @@ class PersonDialog(QDialog):
         while layout.count():
             item = layout.takeAt(0)
             if item.widget():
+                # Cards built before exec_() are only deleted once the dialog
+                # closes, so hide them or they stay visible behind the new ones
+                item.widget().hide()
                 item.widget().deleteLater()
 
         if not self.relation_uploaded_files:
@@ -2232,6 +2252,51 @@ class PersonDialog(QDialog):
             row_idx += 1
 
         self._sync_relation_scroll_height(frame, row_idx)
+        self._check_relation_files()
+
+    def _relation_file_problem(self, entry: dict):
+        if entry.get("path"):
+            return None
+        if entry.get("_no_file"):
+            return NO_FILE
+        return self._file_problems.get(entry.get("evidence_id"))
+
+    def _check_relation_files(self):
+        """Ask the server once per document whether its file still exists."""
+        items = [
+            (f["evidence_id"], f.get("_display_name") or "")
+            for f in self.relation_uploaded_files
+            if f.get("evidence_id") and not f.get("path") and not f.get("_no_file")
+            and f["evidence_id"] not in self._checked_file_ids
+        ]
+        if not items:
+            return
+        self._checked_file_ids.update(eid for eid, _ in items)
+
+        check_files_in_background(
+            self, items, lambda lost: self._mark_relation_files(lost, LOST))
+
+    def _mark_relation_files(self, evidence_ids, problem: str):
+        for ev_id in evidence_ids:
+            self._file_problems[ev_id] = problem
+        self._refresh_relation_thumbnails()
+
+    def _open_relation_doc(self, entry: dict):
+        """Open the document: the local file if just attached, else the server copy."""
+        import os
+        from PyQt5.QtGui import QDesktopServices
+        from ui.components.evidence_viewer import download_and_open_evidence
+
+        path = entry.get("path")
+        if path and os.path.exists(path):
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+                Toast.show_toast(self, tr("page.claim_details.cannot_download"), Toast.ERROR, duration=6000)
+            return
+        evidence_id = entry.get("evidence_id") or ""
+        download_and_open_evidence(
+            self, evidence_id, entry.get("_display_name") or "",
+            on_problem=lambda problem: self._mark_relation_files([evidence_id], problem),
+        )
 
     def _sync_relation_scroll_height(self, frame: QFrame, card_count: int):
         """Size the relation documents area to the actual card heights.
@@ -2257,6 +2322,7 @@ class PersonDialog(QDialog):
 
     def _create_relation_doc_card(self, entry: dict, index: int) -> QWidget:
         """Create a wide card showing evidence type badge + edit/delete icons."""
+        import os
         from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout
         from services.display_mappings import get_evidence_type_display
 
@@ -2307,7 +2373,21 @@ class PersonDialog(QDialog):
         edit_btn.clicked.connect(lambda _, e=entry: self._edit_relation_doc(e))
         h.addWidget(edit_btn)
 
-        h.addStretch(1)
+        file_name = os.path.basename(entry.get("path") or "") or entry.get("_display_name") or ""
+        name_lbl = ElidedLabel(evidence_short_label(file_name, entry.get("reference_number")))
+        name_lbl.setFont(create_font(size=9, weight=FontManager.WEIGHT_MEDIUM))
+        name_lbl.setStyleSheet("QLabel { color: #374151; background: transparent; border: none; }")
+        name_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)  # next to the type badge
+        h.addWidget(name_lbl, 1)
+
+        problem = self._relation_file_problem(entry)
+        if not problem:
+            card.setCursor(Qt.PointingHandCursor)
+            card.mousePressEvent = lambda event, e=entry: (
+                self._open_relation_doc(e) if event.button() == Qt.LeftButton else None)
+        else:
+            h.addWidget(make_problem_label(problem))
+            h.addWidget(make_broken_icon(ScreenScale.h(28), problem))
 
         ev_type_text = get_evidence_type_display(entry.get("evidence_type")) if entry.get("evidence_type") is not None else tr("wizard.person_dialog.document_default")
         badge = QLabel(ev_type_text)
@@ -2380,7 +2460,7 @@ class PersonDialog(QDialog):
         if entry.get("path"):
             filename = os.path.basename(entry["path"])
         elif entry.get("_display_name"):
-            filename = entry["_display_name"]
+            filename = evidence_display_name(entry["_display_name"])
         result = self._show_issue_date_dialog(filename=filename, initial=entry)
         if result is None:
             return
@@ -2467,6 +2547,10 @@ class PersonDialog(QDialog):
         for entry in list(self.relation_uploaded_files):
             self._delete_relation_doc(entry)
 
+    def _exec_popup(self, dlg: QDialog) -> int:
+        """Run a small popup with this dialog dimmed behind it."""
+        return exec_dimmed(dlg, self.findChild(QFrame, "ContentFrame") or self, top_radius=20)
+
     def _show_duplicate_file_dialog(self, file_names: list) -> bool:
         """Show a small floating dialog for duplicate files. Returns True to replace, False to cancel."""
         from PyQt5.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QGraphicsDropShadowEffect
@@ -2481,11 +2565,12 @@ class PersonDialog(QDialog):
         # Container with white background + rounded corners
         container = QWidget(dlg)
         container.setObjectName("dup_container")
-        container.setStyleSheet("""
-            QWidget#dup_container {
+        container.setStyleSheet(f"""
+            QWidget#dup_container {{
                 background-color: #FFFFFF;
+                border: {POPUP_BORDER};
                 border-radius: 10px;
-            }
+            }}
         """)
 
         # Shadow
@@ -2574,7 +2659,7 @@ class PersonDialog(QDialog):
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.addWidget(container)
 
-        return dlg.exec_() == QDialog.Accepted
+        return self._exec_popup(dlg) == QDialog.Accepted
 
     @staticmethod
     def _compute_file_hash(file_path: str) -> str:
@@ -2614,11 +2699,12 @@ class PersonDialog(QDialog):
 
         container = QWidget(dlg)
         container.setObjectName("date_container")
-        container.setStyleSheet("""
-            QWidget#date_container {
+        container.setStyleSheet(f"""
+            QWidget#date_container {{
                 background-color: #FFFFFF;
+                border: {POPUP_BORDER};
                 border-radius: 12px;
-            }
+            }}
         """)
         container.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
@@ -2882,7 +2968,7 @@ class PersonDialog(QDialog):
         main_layout.addWidget(container)
         dlg.adjustSize()
 
-        if dlg.exec_() == QDialog.Accepted:
+        if self._exec_popup(dlg) == QDialog.Accepted:
             y = read_int_from_combo(year_combo)
             m = read_int_from_combo(month_combo)
             d = read_int_from_combo(day_combo)
@@ -2917,11 +3003,12 @@ class PersonDialog(QDialog):
 
         container = QWidget(dlg)
         container.setObjectName("date_ask_container")
-        container.setStyleSheet("""
-            QWidget#date_ask_container {
+        container.setStyleSheet(f"""
+            QWidget#date_ask_container {{
                 background-color: #FFFFFF;
+                border: {POPUP_BORDER};
                 border-radius: 10px;
-            }
+            }}
         """)
 
         shadow = QGraphicsDropShadowEffect()
@@ -2992,7 +3079,7 @@ class PersonDialog(QDialog):
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.addWidget(container)
 
-        if dlg.exec_() == QDialog.Accepted:
+        if self._exec_popup(dlg) == QDialog.Accepted:
             return result[0]
         return None
 

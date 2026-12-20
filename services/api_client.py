@@ -3132,6 +3132,36 @@ class TRRCMSApiClient:
             raise ApiException(message=str(last_error), status_code=status_code)
         raise ApiException(message=f"No download URL succeeded for {evidence_id}", status_code=404)
 
+    def evidence_file_exists(self, evidence_id: str) -> Optional[bool]:
+        """Ask whether the server still has an evidence's file, without downloading it.
+
+        Returns False only when the API itself answers that the file is gone (or
+        empty), and None when the answer is unclear. Raises NetworkException
+        when the server cannot be reached.
+        """
+        self._ensure_valid_token()
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Accept": "*/*",
+            "Accept-Language": self._get_accept_language(),
+        }
+        url = f"{self.base_url}/v1/Surveys/evidence/{evidence_id}/download"
+        try:
+            # stream=True: only the headers are read, the body is never fetched
+            with self._session.get(
+                url, headers=headers, stream=True,
+                timeout=(self._CONNECT_TIMEOUT, self._READ_TIMEOUT),
+                verify=self._verify_ssl(),
+            ) as response:
+                if response.status_code == 200:
+                    return response.headers.get("Content-Length") != "0"
+                if response.status_code == 404 and "json" in response.headers.get("Content-Type", ""):
+                    return False
+                logger.warning(f"Evidence file check for {evidence_id}: HTTP {response.status_code}")
+                return None
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            raise NetworkException(message=str(e), original_error=e)
+
     def _convert_person_to_api_format_with_household(self, person_data: Dict[str, Any], survey_id: str, household_id: str) -> Dict[str, Any]:
         """Convert person data to API format for household-scoped endpoint."""
         import re
