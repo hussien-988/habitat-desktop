@@ -29,6 +29,7 @@ from ui.design_system import Colors, PageDimensions, ScreenScale
 from ui.font_utils import create_font, FontManager
 from ui.style_manager import StyleManager
 from ui.components.icon import Icon
+from ui.components.record_history_panel import make_history_button, open_record_history
 from ui.components.logo import LogoWidget
 from ui.components.toast import Toast
 from services.translation_manager import tr, get_layout_direction, apply_label_alignment
@@ -811,7 +812,9 @@ class CaseEntityDetailsPage(QWidget):
 
     # -- Section header helper --
 
-    def _add_section_header(self, layout, icon_name, title, subtitle=""):
+    def _add_section_header(self, layout, icon_name, title, subtitle="", histories=None):
+        """histories: optional [(kind, record_id, identifier, label)] for
+        "السجل" buttons that open a record's change history."""
         header = QWidget()
         header.setStyleSheet("background: transparent; border: none;")
         h_layout = QHBoxLayout(header)
@@ -843,6 +846,16 @@ class CaseEntityDetailsPage(QWidget):
         h_layout.addWidget(icon_label)
         h_layout.addLayout(title_box)
         h_layout.addStretch()
+        for kind, record_id, identifier, label in histories or []:
+            if not record_id:
+                continue
+            h_layout.addWidget(
+                make_history_button(
+                    lambda k=kind, r=record_id, i=identifier: open_record_history(self, k, r, i),
+                    text=label,
+                ),
+                0, Qt.AlignTop,
+            )
         layout.addWidget(header)
 
     # -- Field helpers --
@@ -1170,10 +1183,18 @@ class CaseEntityDetailsPage(QWidget):
             return
         self._clear_layout(self._property_content)
 
+        bd, ud = self._building_details or {}, self._unit_details or {}
         self._add_section_header(
             self._property_content, "blue",
             tr("page.case_entity.section_property"),
             tr("page.case_entity.section_property_sub"),
+            histories=[
+                ("PropertyUnit", ud.get("id"), str(ud.get("unitIdentifier") or ud.get("unitNumber") or ""),
+                 tr("record_history.button_unit")),
+                ("Building", bd.get("id") or ud.get("buildingId"),
+                 str(bd.get("buildingCode") or bd.get("buildingId") or ""),
+                 tr("record_history.button_building")),
+            ],
         )
 
         grid = QGridLayout()
@@ -1335,7 +1356,19 @@ class CaseEntityDetailsPage(QWidget):
         name_lbl.setWordWrap(True)
         name_lbl.setFont(create_font(size=FontManager.SIZE_BODY, weight=FontManager.WEIGHT_SEMIBOLD))
         name_lbl.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;")
-        v.addWidget(name_lbl)
+        person_id = str(person.get("personId") or person.get("id") or "").strip()
+        if person_id:
+            name_row = QHBoxLayout()
+            name_row.setContentsMargins(0, 0, 0, 0)
+            name_row.setSpacing(ScreenScale.w(8))
+            name_row.addWidget(name_lbl, 1)
+            name_row.addWidget(
+                make_history_button(lambda: open_record_history(self, "Person", person_id, full_name)),
+                0, Qt.AlignTop,
+            )
+            v.addLayout(name_row)
+        else:
+            v.addWidget(name_lbl)
 
         is_contact, is_claimant = server_designations(person)
         badges = build_designation_row(is_contact, is_claimant, ScreenScale.w(6))

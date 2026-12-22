@@ -4474,6 +4474,35 @@ class TRRCMSApiClient:
         body = {"reason": justification}
         return self._request("POST", f"/v1/conflicts/{conflict_id}/escalate", json_data=body)
 
+    # ==================== Record history (audit trail) ====================
+
+    def get_record_history(
+        self,
+        path_segment: str,
+        record_id: str,
+        page_number: int = 1,
+        page_size: int = 50,
+        include_related: bool = True,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Change history of a building, property unit, person or claim, newest first.
+
+        Endpoint: GET /api/v1/{Buildings|PropertyUnits|Persons|Claims}/{id}/history
+        `from_date` / `to_date` are UTC ISO strings.
+        """
+        params: Dict[str, Any] = {
+            "pageNumber": page_number,
+            "pageSize": page_size,
+            "includeRelated": "true" if include_related else "false",
+        }
+        if from_date:
+            params["fromDate"] = from_date
+        if to_date:
+            params["toDate"] = to_date
+        return self._request("GET", f"/v1/{path_segment}/{record_id}/history", params=params)
+
 _api_client_instance: Optional[TRRCMSApiClient] = None
 
 

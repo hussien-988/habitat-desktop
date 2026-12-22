@@ -25,6 +25,7 @@ from ui.design_system import Colors, PageDimensions, ScreenScale
 from ui.font_utils import create_font, FontManager
 from ui.style_manager import StyleManager
 from ui.components.icon import Icon
+from ui.components.record_history_panel import make_history_button, open_record_history
 from ui.components.logo import LogoWidget
 from ui.components.toast import Toast
 from ui.components.empty_property_notice import EmptyPropertyNotice, empty_property_text
@@ -700,8 +701,11 @@ class CaseDetailsPage(QWidget):
 
     # -- Section header helper --
 
-    def _add_section_header(self, layout, icon_name, title, subtitle):
+    def _add_section_header(self, layout, icon_name, title, subtitle, history=None):
         """Card section header: icon next to (title above subtitle), RTL-aware.
+
+        history: optional (kind, record_id, identifier); adds the "السجل"
+        button that opens the record's change history.
 
         The header is locked to its natural height — without this, in a
         QGridLayout where rows must share height, sparser cards would
@@ -752,6 +756,12 @@ class CaseDetailsPage(QWidget):
         h_layout.addWidget(icon_label, 0, Qt.AlignVCenter)
         h_layout.addLayout(title_box, 1)
         h_layout.addStretch(0)
+        if history and history[1]:
+            kind, record_id, identifier = history
+            h_layout.addWidget(
+                make_history_button(lambda: open_record_history(self, kind, record_id, identifier)),
+                0, Qt.AlignVCenter,
+            )
         layout.addWidget(header)
 
     # -- Field helpers --
@@ -1070,10 +1080,14 @@ class CaseDetailsPage(QWidget):
         self._clear_layout(self._building_content)
         ctx = self._context
 
+        building_obj = ctx.building
         self._add_section_header(
             self._building_content, "building-03",
             tr("page.case_details.section_building"),
-            tr("page.case_details.section_building_sub")
+            tr("page.case_details.section_building_sub"),
+            history=("Building",
+                     ctx.get_data("survey_building_uuid") or (building_obj.building_uuid if building_obj else ""),
+                     (building_obj.building_id_formatted or building_obj.building_id) if building_obj else ""),
         )
 
         if not ctx.building:
@@ -1135,10 +1149,14 @@ class CaseDetailsPage(QWidget):
         self._clear_layout(self._unit_content)
         ctx = self._context
 
+        unit_obj = ctx.unit
         self._add_section_header(
             self._unit_content, "elements",
             tr("page.case_details.section_unit"),
-            tr("page.case_details.section_unit_sub")
+            tr("page.case_details.section_unit_sub"),
+            history=("PropertyUnit",
+                     ctx.get_data("survey_property_unit_id") or (unit_obj.unit_uuid if unit_obj else ""),
+                     str(getattr(unit_obj, "unit_number", "") or "") if unit_obj else ""),
         )
 
         if not ctx.unit:
@@ -1373,8 +1391,14 @@ class CaseDetailsPage(QWidget):
         top.setSpacing(ScreenScale.w(8))
         top.addLayout(name_block, 1)
 
-        v.addLayout(top)
         person_id = str(person.get("person_id") or "").strip()
+        if person_id:
+            top.addWidget(
+                make_history_button(lambda: open_record_history(self, "Person", person_id, str(full_name))),
+                0, Qt.AlignTop,
+            )
+
+        v.addLayout(top)
         contact_person_id = str(
             self._context.get_data("contact_person_id") or ""
         ).strip()

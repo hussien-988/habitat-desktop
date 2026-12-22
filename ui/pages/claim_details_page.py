@@ -33,6 +33,7 @@ from ui.components.evidence_file_state import (
     check_files_in_background, make_broken_icon, make_problem_label,
 )
 from ui.components.icon import Icon
+from ui.components.record_history_panel import make_history_button, open_record_history
 from ui.components.logo import LogoWidget
 from ui.components.toast import Toast
 from ui.wizards.office_survey.wizard_styles import COMBO_DOWN_ARROW_STYLE
@@ -613,8 +614,12 @@ class ClaimDetailsPage(QWidget):
 
     # -- Card section headers --
 
-    def _add_section_header(self, layout, icon_name, title, subtitle):
-        """Add a styled section header to a card layout."""
+    def _add_section_header(self, layout, icon_name, title, subtitle, history=None):
+        """Add a styled section header to a card layout.
+
+        history: optional (kind, record_id, identifier) to show the
+        "السجل" button that opens the record's change history.
+        """
         header = QWidget()
         header.setStyleSheet("background: transparent; border: none;")
         h_layout = QHBoxLayout(header)
@@ -645,6 +650,12 @@ class ClaimDetailsPage(QWidget):
         h_layout.addWidget(icon_label)
         h_layout.addLayout(title_box)
         h_layout.addStretch()
+        if history and history[1]:
+            kind, record_id, identifier = history
+            h_layout.addWidget(
+                make_history_button(lambda: open_record_history(self, kind, record_id, identifier)),
+                0, Qt.AlignTop,
+            )
         layout.addWidget(header)
 
     # -- Field helpers --
@@ -830,10 +841,16 @@ class ClaimDetailsPage(QWidget):
         try:
             self._clear_layout(self._person_content)
 
+            person_info = self._person_data or {}
+            person_name = " ".join(
+                p for p in (person_info.get("firstNameArabic"), person_info.get("fatherNameArabic"),
+                            person_info.get("familyNameArabic")) if p
+            ) or self._claim_data.get("primaryClaimantName") or ""
             self._add_section_header(
                 self._person_content, "blue",
                 tr("page.claim_details.claimant_data"),
-                tr("page.claim_details.claimant_data_subtitle")
+                tr("page.claim_details.claimant_data_subtitle"),
+                history=("Person", person_info.get("id") or self._claim_data.get("primaryClaimantId"), person_name),
             )
 
             person = self._person_data
@@ -895,10 +912,14 @@ class ClaimDetailsPage(QWidget):
         try:
             self._clear_layout(self._property_content)
 
+            unit_info = self._unit_data or {}
             self._add_section_header(
                 self._property_content, "blue",
                 tr("page.claim_details.property_unit"),
-                tr("page.claim_details.property_unit_subtitle")
+                tr("page.claim_details.property_unit_subtitle"),
+                history=("PropertyUnit",
+                         unit_info.get("id") or self._claim_data.get("propertyUnitId"),
+                         str(unit_info.get("unitIdentifier") or unit_info.get("unitNumber") or "")),
             )
 
             building = self._building_data
@@ -989,7 +1010,8 @@ class ClaimDetailsPage(QWidget):
             self._add_section_header(
                 self._relation_content, "blue",
                 tr("page.claim_details.claim_type_docs"),
-                tr("page.claim_details.claim_type_docs_subtitle")
+                tr("page.claim_details.claim_type_docs_subtitle"),
+                history=("Claim", self._claim_id, str(self._claim_data.get("claimNumber") or "")),
             )
 
             claim = self._claim_data
