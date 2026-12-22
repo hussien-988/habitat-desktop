@@ -4,13 +4,14 @@
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QFrame,
     QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView,
-    QAbstractItemView, QSizePolicy, QGraphicsDropShadowEffect,
+    QAbstractItemView, QSizePolicy, QGraphicsDropShadowEffect, QPushButton,
 )
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QColor
 
 from ui.font_utils import create_font, FontManager
 from ui.style_manager import StyleManager
+from services.commit_error_messages import explain_commit_errors
 from services.translation_manager import tr, get_layout_direction, get_text_alignment
 from utils.logger import get_logger
 from ui.design_system import Colors, ScreenScale
@@ -44,6 +45,7 @@ class ImportStep6Report(QWidget):
         self.import_controller = import_controller
         self._package_id = package_id
         self._report_data = None
+        self._staged_data = {}
         self._dots_count = 0
         self._setup_ui()
         self._loading_overlay = self._create_loading_overlay()
@@ -269,6 +271,17 @@ class ImportStep6Report(QWidget):
         self._errors_count_label.setStyleSheet("color: #9CA3AF; background: transparent;")
         errors_title_row.addWidget(self._errors_count_label)
         errors_title_row.addStretch()
+
+        self._errors_details_btn = QPushButton(tr("wizard.import.step6.view_reasons"))
+        self._errors_details_btn.setCursor(Qt.PointingHandCursor)
+        self._errors_details_btn.setFont(create_font(size=10, weight=FontManager.WEIGHT_SEMIBOLD))
+        self._errors_details_btn.setStyleSheet(
+            "QPushButton { background: #FFFFFF; color: #B91C1C; border: 1px solid #FCA5A5;"
+            " border-radius: 8px; padding: 4px 14px; }"
+            "QPushButton:hover { background: #FEF2F2; }"
+        )
+        self._errors_details_btn.clicked.connect(self._show_error_details)
+        errors_title_row.addWidget(self._errors_details_btn)
         errors_card_layout.addLayout(errors_title_row)
 
         self._errors_scroll = QScrollArea()
@@ -487,7 +500,14 @@ class ImportStep6Report(QWidget):
             )
             return
 
+        self._package_id = package_id
         self._report_data = result.data or {}
+        # Names and national IDs of the records left out, for readable reasons
+        self._staged_data = {}
+        if self._report_data.get("errors"):
+            staged = self.import_controller.get_staged_entities(package_id)
+            if staged.success:
+                self._staged_data = staged.data or {}
         self._update_ui()
 
     def _update_ui(self):
@@ -640,66 +660,51 @@ class ImportStep6Report(QWidget):
         self._errors_card.setVisible(True)
         self._errors_count_label.setText(tr("wizard.import.step6.error_count", count=len(errors)))
 
-        entity_names = {k: v for k, v in _get_entity_sections()}
-
-        for err in errors:
+        explained = explain_commit_errors(self._report_data, self._staged_data)
+        for cause in explained["causes"]:
             row = QFrame()
-            row.setFixedHeight(ScreenScale.h(48))
+            row.setObjectName("CauseRow")
             row.setStyleSheet("""
-                QFrame {
+                QFrame#CauseRow {
                     background-color: #FEF2F2;
                     border: 1px solid #FECACA;
                     border-radius: 6px;
                 }
-                QFrame QLabel {
+                QFrame#CauseRow QLabel {
                     border: none;
                     background: transparent;
                 }
             """)
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(12, 4, 12, 4)
-            row_layout.setSpacing(12)
+            row_layout = QVBoxLayout(row)
+            row_layout.setContentsMargins(12, 6, 12, 6)
+            row_layout.setSpacing(2)
 
-            entity_type = err.get("entityType", "")
-            entity_label = QLabel(entity_names.get(entity_type, entity_type))
-            entity_label.setFont(create_font(size=9, weight=FontManager.WEIGHT_SEMIBOLD))
-            entity_label.setStyleSheet("color: #991B1B;")
-            entity_label.setMinimumWidth(ScreenScale.w(160))
-            row_layout.addWidget(entity_label)
+            text_label = QLabel(cause["text"])
+            text_label.setFont(create_font(size=9, weight=FontManager.WEIGHT_SEMIBOLD))
+            text_label.setStyleSheet("color: #7F1D1D;")
+            text_label.setWordWrap(True)
+            row_layout.addWidget(text_label)
 
-            original_id = err.get("originalEntityId", "")
-            if original_id:
-                id_label = QLabel(str(original_id)[:12])
-                id_label.setFont(create_font(size=9, weight=FontManager.WEIGHT_REGULAR))
-                id_label.setStyleSheet("color: #B91C1C;")
-                id_label.setFixedWidth(ScreenScale.w(100))
-                row_layout.addWidget(id_label)
-
-            msg = self._clean_error_message(err)
-            msg_label = QLabel(msg)
-            msg_label.setFont(create_font(size=9, weight=FontManager.WEIGHT_REGULAR))
-            msg_label.setStyleSheet("color: #7F1D1D;")
-            msg_label.setWordWrap(True)
-            row_layout.addWidget(msg_label, 1)
+            counts_label = QLabel(cause["counts"])
+            counts_label.setFont(create_font(size=9, weight=FontManager.WEIGHT_REGULAR))
+            counts_label.setStyleSheet("color: #991B1B;")
+            counts_label.setWordWrap(True)
+            row_layout.addWidget(counts_label)
 
             self._errors_layout.addWidget(row)
 
         self._errors_layout.addStretch()
 
-    @staticmethod
-    def _clean_error_message(err: dict) -> str:
-        """Map a backend import error to a clean, localized user message.
-
-        The backend returns raw English errorMessage strings that can leak
-        technical/DB exception text (e.g. SqlException details). We never show
-        that text; we surface a clean Arabic message instead — a specific one
-        for the common duplicate-national-id case, generic otherwise.
-        """
-        raw = (err.get("errorMessage") or "").lower()
-        duplicate_markers = ("national id", "already exists", "duplicate", "unique", "keep-separate")
-        if any(marker in raw for marker in duplicate_markers):
-            return tr("wizard.import.step6.error_duplicate_nid")
-        return tr("wizard.import.step6.error_generic")
+    def _show_error_details(self):
+        """Every record left out, with its reason (same view as the packages page)."""
+        from ui.components.dialogs.commit_errors_dialog import CommitErrorsDialog
+        d = self._report_data or {}
+        CommitErrorsDialog.show_for(
+            self._package_id, self.import_controller,
+            package_number=d.get("packageNumber", ""),
+            preloaded={"report": d, "staged": self._staged_data},
+            parent=self.window(),
+        )
 
     def set_error(self, error_message: str):
         """Set the report to error state with a message."""
@@ -714,6 +719,7 @@ class ImportStep6Report(QWidget):
     def reset(self):
         """Reset the step to initial state."""
         self._report_data = None
+        self._staged_data = {}
         self._set_result_style("success")
         self._result_title.setText(tr("wizard.import.step6.commit_success"))
         self._result_subtitle.setText("")
@@ -751,6 +757,7 @@ class ImportStep6Report(QWidget):
         if self._extra_title is not None:
             self._extra_title.setText(tr("wizard.import.step6.extra_info_title"))
         self._errors_title_label.setText(tr("wizard.import.step6.errors_title"))
+        self._errors_details_btn.setText(tr("wizard.import.step6.view_reasons"))
 
         # Stat box labels
         self._approved_label.setText(tr("wizard.import.step6.stat_approved"))

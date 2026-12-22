@@ -35,13 +35,17 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QDateTime
 
-from services.translation_manager import tr, get_layout_direction, apply_label_alignment
+from services.translation_manager import tr, get_layout_direction, apply_label_alignment, is_rtl
 from services.import_status_map import status_meta, PkgStatus
 from ui.font_utils import create_font, FontManager
 from ui.design_system import Colors, ScreenScale
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Reasons listed on the screen for a ValidationFailed package; the rest are
+# in the validation errors dialog
+_MAX_REASON_LINES = 5
 
 
 _SUB_STATE_PENDING = "pending"
@@ -111,6 +115,9 @@ class ImportStepProcessing(QWidget):
         self._last_failure_at: Optional[QDateTime] = None
         # Cached so update_language can re-render the conflict count label.
         self._last_conflict_count: int = 0
+        # ValidationFailed reasons, loaded once per package
+        self._reason_rows = None
+        self._reasons_worker = None
 
         self._setup_ui()
 
@@ -207,6 +214,31 @@ class ImportStepProcessing(QWidget):
         )
         self._view_errors_btn.clicked.connect(self._show_validation_errors)
         self._view_errors_btn.setVisible(False)
+
+        # ValidationFailed: the reasons themselves, without opening the dialog
+        self._reasons_box = QFrame()
+        self._reasons_box.setObjectName("ReasonsBox")
+        self._reasons_box.setStyleSheet(
+            "QFrame#ReasonsBox { background: #FEF2F2; border: 1px solid #FECACA;"
+            " border-radius: 10px; }"
+            "QFrame#ReasonsBox QLabel { background: transparent; border: none; }"
+        )
+        self._reasons_box.setMaximumWidth(ScreenScale.w(760))
+        reasons_layout = QVBoxLayout(self._reasons_box)
+        reasons_layout.setContentsMargins(16, 12, 16, 12)
+        reasons_layout.setSpacing(4)
+        self._reasons_title = QLabel("")
+        self._reasons_title.setFont(create_font(size=10, weight=FontManager.WEIGHT_SEMIBOLD))
+        self._reasons_title.setStyleSheet("color: #7F1D1D;")
+        reasons_layout.addWidget(self._reasons_title)
+        self._reasons_label = QLabel("")
+        self._reasons_label.setWordWrap(True)
+        self._reasons_label.setFont(create_font(size=10, weight=FontManager.WEIGHT_REGULAR))
+        self._reasons_label.setStyleSheet("color: #991B1B;")
+        reasons_layout.addWidget(self._reasons_label)
+        self._reasons_box.setVisible(False)
+        state_layout.addWidget(self._reasons_box, 0, Qt.AlignHCenter)
+
         state_layout.addWidget(self._view_errors_btn, 0, Qt.AlignHCenter)
 
         # Spinner dots — proves the UI thread is alive.
@@ -363,6 +395,62 @@ class ImportStepProcessing(QWidget):
             self._package_id, self.import_controller, parent=self.window(),
         )
 
+    def _load_validation_reasons(self):
+        """Fetch the staged records once, to list the reasons on the screen."""
+        if self._reason_rows is not None or self._reasons_worker is not None:
+            self._render_validation_reasons()
+            return
+        if not self.import_controller or not self._package_id:
+            return
+        from services.api_worker import ApiWorker
+        self._reasons_title.setText(tr("wizard.import.processing.reasons_loading"))
+        self._reasons_label.setVisible(False)
+        self._reasons_box.setVisible(True)
+        worker = ApiWorker(self.import_controller.get_staged_entities, self._package_id)
+        worker.finished.connect(self._on_validation_reasons_loaded)
+        worker.error.connect(lambda *_: self._on_validation_reasons_loaded(None))
+        self._reasons_worker = worker
+        worker.start()
+
+    def _on_validation_reasons_loaded(self, result):
+        from ui.components.dialogs.validation_errors_dialog import build_error_rows
+        self._reasons_worker = None
+        if result is not None and getattr(result, "success", False):
+            self._reason_rows = build_error_rows(result.data or {})
+        else:
+            logger.warning(f"Validation reasons for package {self._package_id} not loaded")
+            self._reason_rows = []
+        self._render_validation_reasons()
+
+    def _render_validation_reasons(self):
+        """One line per reason: record type (count), identifier, translated reason."""
+        from services.import_error_messages import entity_label, translate_import_error
+        from ui.components.dialogs.import_table_style import counted_label
+        rows = self._reason_rows or []
+        visible = self._current_sub_state == _SUB_STATE_VALIDATION_FAILED and bool(rows)
+        self._reasons_box.setVisible(visible)
+        if not visible:
+            return
+        mark = "\u200f" if is_rtl() else "\u200e"
+        lines = []
+        for row in rows[:_MAX_REASON_LINES]:
+            reasons = tr("commit_error.list_sep").join(
+                dict.fromkeys(translate_import_error(m) for m in row["raw"])
+            )
+            head = counted_label(entity_label(row["entity_type"]), row["count"])
+            if row["identifier"] != "—":
+                head = f"{head} — {row['identifier']}"
+            lines.append(f"{mark}• {head}: {reasons}")
+        rest = len(rows) - _MAX_REASON_LINES
+        if rest > 0:
+            lines.append(mark + tr("wizard.import.processing.reasons_more", count=rest))
+        total = sum(r["count"] for r in rows)
+        self._reasons_title.setText(tr("wizard.import.processing.reasons_title", count=total))
+        self._reasons_label.setText("\n".join(lines))
+        self._reasons_label.setVisible(True)
+        apply_label_alignment(self._reasons_title)
+        apply_label_alignment(self._reasons_label)
+
     def _load_package_summary(self):
         if not self.import_controller or not self._package_id:
             return
@@ -396,7 +484,14 @@ class ImportStepProcessing(QWidget):
         # Hide conflict CTA by default.
         self._conflict_box.setVisible(False)
         self._view_errors_btn.setVisible(sub_state == _SUB_STATE_VALIDATION_FAILED)
-        self._view_errors_btn.setText(tr("page.import_packages.action.view_validation_errors"))
+        self._view_errors_btn.setText(tr("wizard.import.step6.view_reasons"))
+        if sub_state == _SUB_STATE_VALIDATION_FAILED:
+            self._load_validation_reasons()
+        else:
+            self._reasons_box.setVisible(False)
+            # A retry stages the package again: its reasons may change
+            if self._reasons_worker is None:
+                self._reason_rows = None
 
         if sub_state == _SUB_STATE_PENDING:
             self._state_icon.setText("⏳")

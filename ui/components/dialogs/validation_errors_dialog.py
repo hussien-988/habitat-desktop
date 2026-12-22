@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Validation Errors Dialog — why a package failed validation, record by record."""
 
+import re
 from typing import Any, Dict, List
 
 from PyQt5.QtCore import Qt, QPropertyAnimation, QEasingCurve
@@ -16,6 +17,9 @@ from services.import_error_messages import (
     entity_label, parse_import_messages, translate_import_error,
 )
 from services.translation_manager import tr, get_layout_direction
+from ui.components.dialogs.import_table_style import (
+    TABLE_SCROLLBAR_QSS, counted_label, center_on_window, set_header, fit_table_height,
+)
 from ui.components.toast import Toast
 from ui.design_system import ScreenScale, Colors
 from ui.font_utils import create_font, FontManager
@@ -38,6 +42,8 @@ _GROUPS = (
 # LTR embedding keeps codes / national IDs / "1-3" in order inside RTL text
 _LTR = "‪{}‬"
 
+_TECHNICAL_FILE = re.compile(r"^[0-9a-fA-F-]{20,}(\.\w+)?$")
+
 # Workers outlive a dialog closed mid-load; keep them referenced until they finish
 _ACTIVE_WORKERS: List[ApiWorker] = []
 
@@ -59,27 +65,47 @@ def _display_identifier(entity_type: str, e: Dict[str, Any]) -> str:
         return " · ".join(parts) or "—"
     if entity_type == "PropertyUnit":
         return tr("validation_errors_dialog.unit", unit=_LTR.format(ident)) if ident else "—"
-    if entity_type in ("Survey", "Building", "Evidence"):
+    if entity_type == "Evidence":
+        # The file name when it is readable, else the description typed on the device
+        if ident and not _TECHNICAL_FILE.match(ident):
+            return _LTR.format(ident)
+        return str(e.get("displayInfo") or "").strip() or "—"
+    if entity_type in ("Survey", "Building"):
         return _LTR.format(ident) if ident else "—"
     return "—"
 
 
 def build_error_rows(staged: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Records with blocking validation errors (warnings are not shown)."""
-    rows = []
+    """Records with blocking validation errors (warnings are not shown).
+
+    Records of one type that read the same (same identifier, same errors)
+    are one row with a count, so the table does not repeat a line.
+    """
+    rows: List[Dict[str, Any]] = []
+    by_key: Dict[tuple, Dict[str, Any]] = {}
     for key, entity_type in _GROUPS:
         for e in (staged or {}).get(key) or []:
             raw = parse_import_messages(e.get("validationErrors"))
             if not raw:
                 continue
-            rows.append({
+            identifier = _display_identifier(entity_type, e)
+            raw_identifier = " | ".join(
+                str(v) for v in (e.get("identifier"), e.get("displayInfo"), e.get("originalEntityId")) if v
+            )
+            group_key = (entity_type, identifier, tuple(raw))
+            if group_key in by_key:
+                by_key[group_key]["count"] += 1
+                by_key[group_key]["raw_identifiers"].append(raw_identifier)
+                continue
+            row = {
                 "entity_type": entity_type,
-                "identifier": _display_identifier(entity_type, e),
+                "identifier": identifier,
                 "raw": raw,
-                "raw_identifier": " | ".join(
-                    str(v) for v in (e.get("identifier"), e.get("displayInfo"), e.get("originalEntityId")) if v
-                ),
-            })
+                "count": 1,
+                "raw_identifiers": [raw_identifier],
+            }
+            by_key[group_key] = row
+            rows.append(row)
     return rows
 
 
@@ -181,9 +207,8 @@ class ValidationErrorsDialog(QDialog):
             "QTableWidget::item { padding: 6px 8px; border-bottom: 1px solid #F1F5F9; color: #1F2937; }"
             "QHeaderView::section { background: #F8FAFC; color: #475569; border: none;"
             " border-bottom: 1px solid #E2E8F0; padding: 8px; }"
+            + TABLE_SCROLLBAR_QSS
         )
-        self._table.setMinimumHeight(ScreenScale.h(220))
-        self._table.setMaximumHeight(ScreenScale.h(440))
         card_layout.addWidget(self._table)
 
         btn_row = QHBoxLayout()
@@ -266,7 +291,7 @@ class ValidationErrorsDialog(QDialog):
         self._title_lbl.setText(tr("validation_errors_dialog.title"))
         self._copy_btn.setText(tr("import_errors.copy_for_support"))
         self._close_btn.setText(tr("quarantine_dialog.close"))
-        self._table.setHorizontalHeaderLabels([
+        set_header(self._table, [
             tr("validation_errors_dialog.col_type"),
             tr("validation_errors_dialog.col_identifier"),
             tr("validation_errors_dialog.col_reason"),
@@ -285,12 +310,17 @@ class ValidationErrorsDialog(QDialog):
         elif not self._rows:
             self._set_status(tr("validation_errors_dialog.empty"), "#64748B")
         else:
-            self._summary_lbl.setText(tr("validation_errors_dialog.summary", count=len(self._rows)))
+            total = sum(r["count"] for r in self._rows)
+            self._summary_lbl.setText(tr("validation_errors_dialog.summary", count=total))
             self._fill_table()
 
         self._copy_btn.adjustSize()
         self._close_btn.adjustSize()
         self.adjustSize()
+        self._table.resizeRowsToContents()
+        fit_table_height(self._table, ScreenScale.h(440))
+        if self.isVisible():
+            self._center_on_parent()
 
     def _set_status(self, text: str, color: str):
         self._status_lbl.setText(text)
@@ -301,19 +331,22 @@ class ValidationErrorsDialog(QDialog):
         for i, row in enumerate(self._rows):
             # Same reason twice on one record (e.g. two validators) reads as one line
             reasons = list(dict.fromkeys(translate_import_error(m) for m in row["raw"]))
-            cells = (entity_label(row["entity_type"]), row["identifier"], "\n".join(reasons))
+            cells = (counted_label(entity_label(row["entity_type"]), row["count"]),
+                     row["identifier"], "\n".join(reasons))
             for col, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignLeading | Qt.AlignVCenter)
                 self._table.setItem(i, col, item)
         self._table.resizeRowsToContents()
+        fit_table_height(self._table, ScreenScale.h(440))
 
     def _copy_for_support(self):
         """Raw (technical) details to paste to support — not shown on screen."""
         lines = [f"Package {self._package_number} — validation errors"]
         for row in self._rows:
-            for msg in row["raw"]:
-                lines.append(f"{row['entity_type']} | {row['raw_identifier']} | {msg}")
+            for raw_identifier in row["raw_identifiers"]:
+                for msg in row["raw"]:
+                    lines.append(f"{row['entity_type']} | {raw_identifier} | {msg}")
         QApplication.clipboard().setText("\n".join(lines))
         Toast.show_toast(self, tr("import_errors.copied"), Toast.SUCCESS)
 
@@ -322,15 +355,7 @@ class ValidationErrorsDialog(QDialog):
         self._populate_values()
 
     def _center_on_parent(self):
-        parent = self.parent()
-        if not parent:
-            return
-        main_window = parent.window() if hasattr(parent, "window") else parent
-        self.adjustSize()
-        rect = main_window.geometry()
-        cx = rect.x() + (rect.width() - self.width()) // 2
-        cy = rect.y() + (rect.height() - self.height()) // 2
-        self.move(cx, cy)
+        center_on_window(self)
 
     def _animate_in(self):
         try:
@@ -346,6 +371,9 @@ class ValidationErrorsDialog(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        # Column widths are final only now; wrapped reasons need the row heights again
+        self._table.resizeRowsToContents()
+        fit_table_height(self._table, ScreenScale.h(440))
         self._center_on_parent()
 
     @classmethod
