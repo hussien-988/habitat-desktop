@@ -172,10 +172,25 @@ class ImportStep6Report(QWidget):
         breakdown_layout.setContentsMargins(24, 20, 24, 20)
         breakdown_layout.setSpacing(14)
 
+        breakdown_title_row = QHBoxLayout()
         self._breakdown_title = QLabel(tr("wizard.import.step6.breakdown_title"))
         self._breakdown_title.setFont(create_font(size=12, weight=FontManager.WEIGHT_SEMIBOLD))
         self._breakdown_title.setStyleSheet("color: #212B36; background: transparent;")
-        breakdown_layout.addWidget(self._breakdown_title)
+        breakdown_title_row.addWidget(self._breakdown_title)
+        breakdown_title_row.addStretch()
+
+        # Every record of the package and whether it was imported
+        self._content_btn = QPushButton(tr("package_content.button"))
+        self._content_btn.setCursor(Qt.PointingHandCursor)
+        self._content_btn.setFont(create_font(size=10, weight=FontManager.WEIGHT_SEMIBOLD))
+        self._content_btn.setStyleSheet(
+            "QPushButton { background: #FFFFFF; color: #3890DF; border: 1px solid #3890DF;"
+            " border-radius: 8px; padding: 4px 14px; }"
+            "QPushButton:hover { background: #EFF6FF; }"
+        )
+        self._content_btn.clicked.connect(self._show_package_content)
+        breakdown_title_row.addWidget(self._content_btn)
+        breakdown_layout.addLayout(breakdown_title_row)
 
         self._breakdown_table = QTableWidget()
         self._breakdown_table.setColumnCount(5)
@@ -691,6 +706,14 @@ class ImportStep6Report(QWidget):
             counts_label.setWordWrap(True)
             row_layout.addWidget(counts_label)
 
+            if cause.get("hint"):
+                hint_label = QLabel(cause["hint"])
+                hint_label.setFont(create_font(size=9, weight=FontManager.WEIGHT_MEDIUM))
+                hint_label.setStyleSheet("color: #374151;")
+                hint_label.setWordWrap(True)
+                row_layout.addSpacing(4)
+                row_layout.addWidget(hint_label)
+
             self._errors_layout.addWidget(row)
 
         self._errors_layout.addStretch()
@@ -704,6 +727,21 @@ class ImportStep6Report(QWidget):
             package_number=d.get("packageNumber", ""),
             preloaded={"report": d, "staged": self._staged_data},
             parent=self.window(),
+        )
+
+    def _show_package_content(self):
+        """Every record of the package, imported or not, with the reason."""
+        from services.import_status_map import PkgStatus
+        from ui.components.dialogs.package_content_dialog import PackageContentDialog
+        d = self._report_data or {}
+        status = {
+            "Completed": PkgStatus.COMPLETED,
+            "PartiallyCompleted": PkgStatus.PARTIALLY_COMPLETED,
+            "Failed": PkgStatus.FAILED,
+        }.get(str(d.get("status") or ""), PkgStatus.COMPLETED)
+        PackageContentDialog.show_for(
+            self._package_id, self.import_controller, status,
+            package_number=d.get("packageNumber", ""), parent=self.window(),
         )
 
     def set_error(self, error_message: str):
@@ -753,6 +791,7 @@ class ImportStep6Report(QWidget):
         # Section titles
         self._stats_title.setText(tr("wizard.import.step6.results_summary"))
         self._breakdown_title.setText(tr("wizard.import.step6.breakdown_title"))
+        self._content_btn.setText(tr("package_content.button"))
         # _extra_title was removed with the legacy "Additional info" card.
         if self._extra_title is not None:
             self._extra_title.setText(tr("wizard.import.step6.extra_info_title"))

@@ -29,6 +29,7 @@ from services.import_status_map import (
     status_meta, is_history_status, queue_sort_priority,
     HISTORY as _HISTORY_STATUSES, PkgStatus,
 )
+from services.package_content import has_content
 from app.config import Config
 from utils.logger import get_logger
 
@@ -76,21 +77,43 @@ class _PackageCard(AnimatedCard):
     def set_selected(self, selected: bool):
         """Toggle the card's selected look.
 
-        AnimatedCard reads its bg from the instance-level `_CARD_BG` /
-        `_CARD_BG_HOVER` attributes during paintEvent, so overriding them
-        here is enough to visually mark the selection. Unset to restore
-        the default.
+        The card background is a stylesheet that AnimatedCard only re-applies
+        on mouse enter/leave, so the style is re-applied here right away;
+        otherwise a deselected card stays blue until the mouse crosses it.
         """
         if self._is_selected == selected:
             return
         self._is_selected = selected
-        if selected:
-            self._CARD_BG = "#DCEBFF"
-            self._CARD_BG_HOVER = "#CDE2FF"
+        if self._hovered:
+            self._apply_hover_style()
         else:
-            self._CARD_BG = type(self)._CARD_BG
-            self._CARD_BG_HOVER = type(self)._CARD_BG_HOVER
+            self._apply_base_style()
         self.update()
+
+    def _apply_selected_style(self, hovered: bool):
+        r = self._border_radius
+        top = "#CDE2FF" if hovered else "#DCEBFF"
+        self.setStyleSheet(
+            f"{self._class_name()} {{"
+            f"  background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+            f"    stop:0 {top}, stop:1 #E8F1FC);"
+            f"  border-radius: {r}px;"
+            f"  border: 2px solid #3890DF;"
+            f"}}"
+        )
+
+    def _apply_base_style(self):
+        if getattr(self, "_is_selected", False):
+            self.setLayoutDirection(get_layout_direction())
+            self._apply_selected_style(hovered=False)
+        else:
+            super()._apply_base_style()
+
+    def _apply_hover_style(self):
+        if getattr(self, "_is_selected", False):
+            self._apply_selected_style(hovered=True)
+        else:
+            super()._apply_hover_style()
 
     def _build_content(self, layout):
         from PyQt5.QtWidgets import QHBoxLayout, QLabel
@@ -492,6 +515,22 @@ class ImportPackagesPage(QWidget):
         self._cancel_btn.clicked.connect(self._on_cancel_failed_package)
         layout.addWidget(self._cancel_btn)
 
+        # Every record of the package and whether it was imported
+        self._content_btn = QPushButton(tr("package_content.button"))
+        self._content_btn.setCursor(Qt.PointingHandCursor)
+        self._content_btn.setMinimumHeight(ScreenScale.h(42))
+        self._content_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self._content_btn.setFont(create_font(size=9, weight=FontManager.WEIGHT_SEMIBOLD))
+        self._content_btn.setStyleSheet(
+            "QPushButton { background: white; color: #3890DF; border: 1px solid #3890DF;"
+            " border-radius: 10px; padding: 0 18px; font-size: 11pt;"
+            " font-weight: 600; min-height: 44px; }"
+            " QPushButton:hover { background: #EFF6FF; }"
+        )
+        self._content_btn.setVisible(False)
+        self._content_btn.clicked.connect(self._show_package_content)
+        layout.addWidget(self._content_btn)
+
         self._start_btn = QPushButton(tr("page.import_packages.start_processing"))
         self._start_btn.setCursor(Qt.PointingHandCursor)
         self._start_btn.setMinimumHeight(ScreenScale.h(42))
@@ -527,7 +566,7 @@ class ImportPackagesPage(QWidget):
         if status_code == PkgStatus.VALIDATION_FAILED:
             self._show_validation_errors(self._selected_pkg_id)
             return
-        if status_code == PkgStatus.PARTIALLY_COMPLETED:
+        if status_code in (PkgStatus.PARTIALLY_COMPLETED, PkgStatus.FAILED):
             self._show_commit_errors(self._selected_pkg_id)
             return
         self._on_view_package(self._selected_pkg_id)
@@ -1064,9 +1103,9 @@ class ImportPackagesPage(QWidget):
         """Enable / label the bottom action button from the current selection.
 
         ACTIONABLE statuses (Pending → Completed progression) open the
-        wizard. Of the dead-end statuses, Quarantined, ValidationFailed and
-        PartiallyCompleted show their reasons and Cancelled can be restored;
-        the rest (Failed) hide the button.
+        wizard. Of the dead-end statuses, Quarantined, ValidationFailed,
+        PartiallyCompleted and Failed show their reasons and Cancelled can be
+        restored.
         """
         from services.import_status_map import (
             action_label_key, is_actionable_status,
@@ -1088,6 +1127,8 @@ class ImportPackagesPage(QWidget):
 
             actionable = is_actionable_status(status_code) if status_code else True
             self._cancel_btn.setVisible(status_code == PkgStatus.VALIDATION_FAILED)
+            self._content_btn.setText(tr("package_content.button"))
+            self._content_btn.setVisible(has_content(status_code))
 
             if status_code == PkgStatus.CANCELLED:
                 self._start_btn.setVisible(True)
@@ -1119,6 +1160,14 @@ class ImportPackagesPage(QWidget):
                 self._start_btn.setToolTip("")
                 self._start_btn.adjustSize()
 
+            elif status_code == PkgStatus.FAILED:
+                # Why it stopped; a server fault during the commit can be retried there
+                self._start_btn.setVisible(True)
+                self._start_btn.setEnabled(True)
+                self._start_btn.setText(tr("page.import_packages.action.view_failure"))
+                self._start_btn.setToolTip("")
+                self._start_btn.adjustSize()
+
             elif status_code and actionable:
                 self._start_btn.setVisible(True)
                 self._start_btn.setEnabled(True)
@@ -1139,6 +1188,7 @@ class ImportPackagesPage(QWidget):
                 self._start_btn.adjustSize()
 
         else:
+            self._content_btn.setVisible(False)
             self._selected_label.clear()
             self._selected_label.setVisible(False)
             self._cancel_btn.setVisible(False)
@@ -1365,7 +1415,7 @@ class ImportPackagesPage(QWidget):
         )
 
     def _show_commit_errors(self, package_id):
-        """Open why some records of a PartiallyCompleted package were not imported."""
+        """Open why records of a PartiallyCompleted or Failed package were not imported."""
         from ui.components.dialogs.commit_errors_dialog import CommitErrorsDialog
         package_name = ""
         if self._selected_card is not None:
@@ -1373,6 +1423,18 @@ class ImportPackagesPage(QWidget):
         CommitErrorsDialog.show_for(
             package_id, self.import_controller,
             package_number=package_name, parent=self.window(),
+            on_retry=lambda: self._reset_commit(package_id),
+        )
+
+    def _show_package_content(self):
+        """Every record of the selected package, imported or not, with the reason."""
+        if not self._selected_pkg_id or self._selected_card is None:
+            return
+        from ui.components.dialogs.package_content_dialog import PackageContentDialog
+        data = self._selected_card._data
+        PackageContentDialog.show_for(
+            self._selected_pkg_id, self.import_controller, data.get("status_code"),
+            package_number=data.get("package_name", ""), parent=self.window(),
         )
 
     def _show_quarantine_report(self, package_id):
@@ -1399,11 +1461,13 @@ class ImportPackagesPage(QWidget):
             self._spinner.hide_loading()
 
     def _reset_commit(self, package_id):
+        """Retry a commit that stopped on a server fault: back to ReadyToCommit,
+        then open the package so the user imports it again."""
         # Confirm + collect required reason (backend persists it for audit).
         if not ErrorHandler.confirm(
             self,
-            tr("import.error.reset_confirm_body"),
-            tr("import.error.reset_confirm_title"),
+            tr("commit_errors_dialog.retry_confirm_body"),
+            tr("commit_errors_dialog.retry_confirm_title"),
         ):
             return
         # Match the cancel/reset reason flow elsewhere — use the project's
@@ -1411,28 +1475,25 @@ class ImportPackagesPage(QWidget):
         from ui.pages.import_wizard_page import _prompt_reason_via_bottom_sheet
         reason = _prompt_reason_via_bottom_sheet(
             self,
-            title=tr("import.error.reset_reason_title"),
-            field_label=tr("import.error.reset_reason_prompt"),
+            title=tr("commit_errors_dialog.retry_reason_title"),
+            field_label=tr("commit_errors_dialog.retry_reason_prompt"),
             submit_text=tr("action.retry"),
             cancel_text=tr("action.dismiss"),
         )
         if not reason:
-            ErrorHandler.show_error(self, tr("import.error.reset_reason_required"))
+            ErrorHandler.show_error(self, tr("commit_errors_dialog.retry_reason_required"))
             return
 
         self._spinner.show_loading()
         try:
             result = self.import_controller.reset_commit(package_id, reason=reason)
             if result.success:
-                ErrorHandler.show_success(
-                    self,
-                    result.message_ar or tr("page.import_packages.reset_done"),
-                )
                 self._load_packages()
+                self._on_view_package(package_id)
             else:
                 ErrorHandler.show_error(
                     self,
-                    result.message_ar or tr("page.import_packages.reset_failed"),
+                    result.message_ar or tr("commit_errors_dialog.retry_failed"),
                 )
         except Exception as e:
             log_exception(e, logger, context="import.reset_commit")

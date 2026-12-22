@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Commit Errors Dialog — why some records of a partially imported package were not imported."""
+"""Commit Errors Dialog — why records of a partially imported or failed package were not imported."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
-from PyQt5.QtCore import Qt, QPropertyAnimation, QEasingCurve
+from PyQt5.QtCore import Qt, QPropertyAnimation, QEasingCurve, QRect, QTimer
+from PyQt5.QtGui import QFontMetrics
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton,
     QSizePolicy, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
@@ -11,8 +12,10 @@ from PyQt5.QtWidgets import (
 )
 
 from services.api_worker import ApiWorker
-from services.commit_error_messages import explain_commit_errors
-from services.import_error_messages import entity_label
+from services.commit_error_messages import (
+    entity_label, explain_commit_errors, explain_package_failure,
+)
+from services.import_status_map import PkgStatus
 from services.translation_manager import tr, get_layout_direction
 from ui.components.dialogs.import_table_style import (
     TABLE_SCROLLBAR_QSS, counted_label, center_on_window, set_header, fit_table_height,
@@ -25,6 +28,11 @@ from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# Space a table cell takes around its text: the style sheet's item padding
+# (8px each side, 6px top and bottom) plus the view's own text margins
+_CELL_PAD_W = 16 + 12
+_CELL_PAD_H = 12 + 10
+
 # Workers outlive a dialog closed mid-load; keep them referenced until they finish
 _ACTIVE_WORKERS: List[ApiWorker] = []
 
@@ -35,18 +43,21 @@ def _release_worker(worker: ApiWorker) -> None:
 
 
 def fetch_commit_errors(import_controller, package_id: str) -> Dict[str, Any]:
-    """Commit report + staged records (names, national IDs) of one package.
+    """Commit report, staged records (names, national IDs) and the package
+    itself (status, error message of a Failed package).
 
-    Raises when the report cannot be read; staged records are optional and
-    only make the record labels richer.
+    Raises when neither the report nor the package can be read; the rest only
+    make the wording richer.
     """
     report = import_controller.get_commit_report(package_id)
-    if not report.success:
+    package = import_controller.get_package(package_id)
+    if not report.success and not package.success:
         raise RuntimeError(report.message or "commit report not available")
     staged = import_controller.get_staged_entities(package_id)
     return {
-        "report": report.data or {},
+        "report": (report.data or {}) if report.success else {},
         "staged": (staged.data or {}) if staged.success else {},
+        "package": (package.data or {}) if package.success else {},
     }
 
 
@@ -54,13 +65,16 @@ class CommitErrorsDialog(QDialog):
     """Summary + one line per cause + record table, with a copy-for-support action."""
 
     def __init__(self, package_id: str, import_controller, package_number: str = "",
-                 preloaded: Optional[Dict[str, Any]] = None, parent=None):
+                 preloaded: Optional[Dict[str, Any]] = None, parent=None,
+                 on_retry: Optional[Callable[[], None]] = None):
         super().__init__(parent)
         self._package_id = package_id
         self._package_number = package_number or package_id
         self._import_controller = import_controller
+        self._on_retry = on_retry
         self._data: Dict[str, Any] = {}
-        self._explained: Dict[str, Any] = {"causes": [], "rows": []}
+        self._explained: Dict[str, Any] = {"causes": [], "rows": [], "crashed": False}
+        self._package_cause: Optional[Dict[str, Any]] = None
         self._state = "loading"  # loading | failed | ready
         self._worker = None
 
@@ -161,8 +175,10 @@ class CommitErrorsDialog(QDialog):
         self._table.verticalHeader().setVisible(False)
         self._table.setFont(create_font(size=10, weight=FontManager.WEIGHT_REGULAR))
         header = self._table.horizontalHeader()
+        # Record and reason share the width and wrap: a long record (a person
+        # and a unit) must not squeeze the reason into a cut-off column
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
         header.setSectionResizeMode(2, QHeaderView.Stretch)
         header.setFont(create_font(size=10, weight=FontManager.WEIGHT_SEMIBOLD))
         self._table.setStyleSheet(
@@ -188,6 +204,27 @@ class CommitErrorsDialog(QDialog):
         self._copy_btn.clicked.connect(self._copy_for_support)
         btn_row.addWidget(self._copy_btn)
         btn_row.addStretch()
+
+        # Only for a commit that stopped on a server fault: nothing else can
+        # change by trying again
+        self._retry_btn = QPushButton()
+        self._retry_btn.setCursor(Qt.PointingHandCursor)
+        self._retry_btn.setFont(create_font(size=10, weight=FontManager.WEIGHT_MEDIUM))
+        self._retry_btn.setMinimumHeight(ScreenScale.h(36))
+        self._retry_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self._retry_btn.setStyleSheet(
+            "QPushButton {"
+            " background: #FFFFFF;"
+            f" color: {Colors.PRIMARY_BLUE};"
+            f" border: 1px solid {Colors.PRIMARY_BLUE};"
+            " border-radius: 8px;"
+            " padding: 0 18px;"
+            "}"
+            "QPushButton:hover { background: #EFF6FF; }"
+        )
+        self._retry_btn.clicked.connect(self._retry)
+        self._retry_btn.setVisible(False)
+        btn_row.addWidget(self._retry_btn)
 
         self._close_btn = QPushButton()
         self._close_btn.setCursor(Qt.PointingHandCursor)
@@ -250,11 +287,20 @@ class CommitErrorsDialog(QDialog):
 
     # -- view ---------------------------------------------------------------
 
+    def _is_failed(self) -> bool:
+        package = self._data.get("package") or {}
+        report = self._data.get("report") or {}
+        return (package.get("status") == PkgStatus.FAILED
+                or str(report.get("status") or "") == "Failed")
+
     def _populate_values(self):
-        self._title_lbl.setText(tr("commit_errors_dialog.title"))
+        failed = self._state == "ready" and self._is_failed()
+        self._title_lbl.setText(tr("commit_errors_dialog.title_failed" if failed
+                                   else "commit_errors_dialog.title"))
         self._causes_title_lbl.setText(tr("commit_errors_dialog.causes_title"))
         self._details_title_lbl.setText(tr("commit_errors_dialog.details_title"))
         self._copy_btn.setText(tr("import_errors.copy_for_support"))
+        self._retry_btn.setText(tr("commit_errors_dialog.retry"))
         self._close_btn.setText(tr("quarantine_dialog.close"))
         set_header(self._table, [
             tr("commit_errors_dialog.col_type"),
@@ -263,16 +309,30 @@ class CommitErrorsDialog(QDialog):
         ])
 
         # Wording follows the current language, so it is rebuilt on every refresh
+        self._package_cause = None
         if self._state == "ready":
             self._explained = explain_commit_errors(self._data.get("report"), self._data.get("staged"))
+            # A Failed package whose report has no per-record reasons: say why
+            # the package itself stopped
+            if failed and (self._explained["crashed"] or not self._explained["rows"]):
+                self._package_cause = explain_package_failure(
+                    (self._data.get("package") or {}).get("errorMessage"),
+                    crashed=self._explained["crashed"],
+                )
         rows = self._explained["rows"]
         ready_with_rows = self._state == "ready" and bool(rows)
-        for w in (self._summary_lbl, self._causes_title_lbl, self._causes_scroll,
-                  self._details_title_lbl, self._table, self._copy_btn):
+        package_only = self._package_cause is not None and not rows
+        for w in (self._summary_lbl, self._details_title_lbl, self._table):
             w.setVisible(ready_with_rows)
-        self._status_lbl.setVisible(not ready_with_rows)
+        for w in (self._causes_title_lbl, self._causes_scroll, self._copy_btn):
+            w.setVisible(ready_with_rows or package_only)
+        self._retry_btn.setVisible(bool(self._package_cause and self._package_cause["retry"]
+                                        and self._on_retry is not None))
+        self._status_lbl.setVisible(not (ready_with_rows or package_only))
 
-        if self._state == "loading":
+        if package_only:
+            self._fill_causes([self._package_cause])
+        elif self._state == "loading":
             self._set_status(tr("commit_errors_dialog.loading"), "#64748B")
         elif self._state == "failed":
             self._set_status(tr("commit_errors_dialog.load_failed"), "#991B1B")
@@ -286,10 +346,14 @@ class CommitErrorsDialog(QDialog):
                 approved=report.get("totalRecordsApproved", 0),
                 failed=report.get("totalRecordsFailed", len(rows)),
             ))
-            self._fill_causes()
+            causes = list(self._explained["causes"])
+            if self._package_cause is not None:
+                causes.insert(0, self._package_cause)
+            self._fill_causes(causes)
             self._fill_table()
 
         self._copy_btn.adjustSize()
+        self._retry_btn.adjustSize()
         self._close_btn.adjustSize()
         self.adjustSize()
         self._fit_rows()
@@ -300,12 +364,12 @@ class CommitErrorsDialog(QDialog):
         self._status_lbl.setText(text)
         self._status_lbl.setStyleSheet(f"color: {color}; background: transparent;")
 
-    def _fill_causes(self):
+    def _fill_causes(self, causes: List[Dict[str, Any]]):
         while self._causes_layout.count():
             item = self._causes_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-        for cause in self._explained["causes"]:
+        for cause in causes:
             box = QFrame()
             box.setObjectName("CauseBox")
             box.setStyleSheet(
@@ -320,11 +384,19 @@ class CommitErrorsDialog(QDialog):
             text.setFont(create_font(size=10, weight=FontManager.WEIGHT_SEMIBOLD))
             text.setStyleSheet("color: #7F1D1D;")
             lay.addWidget(text)
-            counts = QLabel(cause["counts"])
-            counts.setWordWrap(True)
-            counts.setFont(create_font(size=9, weight=FontManager.WEIGHT_REGULAR))
-            counts.setStyleSheet("color: #991B1B;")
-            lay.addWidget(counts)
+            if cause.get("counts"):
+                counts = QLabel(cause["counts"])
+                counts.setWordWrap(True)
+                counts.setFont(create_font(size=9, weight=FontManager.WEIGHT_REGULAR))
+                counts.setStyleSheet("color: #991B1B;")
+                lay.addWidget(counts)
+            if cause.get("hint"):
+                hint = QLabel(cause["hint"])
+                hint.setWordWrap(True)
+                hint.setFont(create_font(size=9, weight=FontManager.WEIGHT_MEDIUM))
+                hint.setStyleSheet("color: #374151;")
+                lay.addSpacing(ScreenScale.h(4))
+                lay.addWidget(hint)
             self._causes_layout.addWidget(box)
 
     def _fill_table(self):
@@ -343,20 +415,40 @@ class CommitErrorsDialog(QDialog):
         self._fit_rows()
 
     def _fit_rows(self):
-        # The size hint leaves out the item padding of the style sheet, which
-        # cuts the last line of a reason wrapped over three lines
-        self._table.resizeRowsToContents()
-        for i in range(self._table.rowCount()):
-            self._table.setRowHeight(i, self._table.rowHeight(i) + ScreenScale.h(6))
-        fit_table_height(self._table, ScreenScale.h(360))
+        # Row heights from the wrapped text at the real column widths: the
+        # size hint leaves out the item padding of the style sheet (6px 8px)
+        # and the cell's text margins, and Qt then cuts the last line with "…"
+        table = self._table
+        metrics = QFontMetrics(table.font())
+        for i in range(table.rowCount()):
+            height = 0
+            for col in range(table.columnCount()):
+                item = table.item(i, col)
+                if item is None:
+                    continue
+                width = max(ScreenScale.w(40), table.columnWidth(col) - _CELL_PAD_W)
+                rect = metrics.boundingRect(QRect(0, 0, width, 100000), Qt.TextWordWrap, item.text())
+                height = max(height, rect.height())
+            table.setRowHeight(i, height + _CELL_PAD_H)
+        fit_table_height(table, ScreenScale.h(360))
 
     def _copy_for_support(self):
         """Raw (technical) details to paste to support — not shown on screen."""
         lines = [f"Package {self._package_number} — records not imported"]
+        package_error = (self._data.get("package") or {}).get("errorMessage")
+        if package_error:
+            lines.append(f"Package error: {package_error}")
         for row in self._explained["rows"]:
             lines.append(f"{row['entity_type']} | {row['raw_id']} | {row['raw']}")
         QApplication.clipboard().setText("\n".join(lines))
         Toast.show_toast(self, tr("import_errors.copied"), Toast.SUCCESS)
+
+    def _retry(self):
+        """Close, then let the page reset the package and reopen it."""
+        callback = self._on_retry
+        self.accept()
+        if callback is not None:
+            QTimer.singleShot(0, callback)
 
     def update_language(self, is_arabic: bool = True):
         self.setLayoutDirection(get_layout_direction())
@@ -385,9 +477,10 @@ class CommitErrorsDialog(QDialog):
 
     @classmethod
     def show_for(cls, package_id: str, import_controller, package_number: str = "",
-                 preloaded: Optional[Dict[str, Any]] = None, parent=None) -> None:
+                 preloaded: Optional[Dict[str, Any]] = None, parent=None,
+                 on_retry: Optional[Callable[[], None]] = None) -> None:
         dlg = cls(package_id, import_controller, package_number=package_number,
-                  preloaded=preloaded, parent=parent)
+                  preloaded=preloaded, parent=parent, on_retry=on_retry)
         if parent is not None:
             exec_dimmed(dlg, parent.window())
         else:
