@@ -96,7 +96,7 @@ _RULES: List[_Rule] = [
      lambda m: tr("import_error.empty_reason_too_long")),
     (re.compile(r"^Referenced (\w+) .* not found in batch$"),
      lambda m: _with("import_error.reference_missing", entity=_entity(m[1]))),
-    (re.compile(r"references (\w+) .* which does not exist in the package"),
+    (re.compile(r"references (\w+) .* which does not exist in (?:the package|batch)"),
      lambda m: _with("import_error.reference_missing", entity=_entity(m[1]))),
     (re.compile(r"^Evidence has no linked Person, Relation, or Claim$"),
      lambda m: tr("import_error.evidence_unlinked")),
