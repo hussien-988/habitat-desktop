@@ -455,7 +455,10 @@ class ImportPackagesPage(QWidget):
         processing.
         """
         bar = QFrame()
-        bar.setFixedHeight(ScreenScale.h(64))
+        # Height from its content: the buttons keep a 44px minimum, which a
+        # fixed, screen-scaled bar height cut off on smaller screens
+        bar.setMinimumHeight(ScreenScale.h(64))
+        bar.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         bar.setStyleSheet(
             "QFrame { background: #F7FAFF; border-top: 1px solid #E2EAF2;"
             " border-bottom-left-radius: 16px; border-bottom-right-radius: 16px; }"
@@ -523,6 +526,9 @@ class ImportPackagesPage(QWidget):
             return
         if status_code == PkgStatus.VALIDATION_FAILED:
             self._show_validation_errors(self._selected_pkg_id)
+            return
+        if status_code == PkgStatus.PARTIALLY_COMPLETED:
+            self._show_commit_errors(self._selected_pkg_id)
             return
         self._on_view_package(self._selected_pkg_id)
 
@@ -1057,9 +1063,10 @@ class ImportPackagesPage(QWidget):
     def _update_action_bar(self):
         """Enable / label the bottom action button from the current selection.
 
-        Only ACTIONABLE statuses (Pending → Completed progression) enable
-        the button. Dead-end statuses (Quarantined, Cancelled, Failed,
-        ValidationFailed, PartiallyCompleted) leave the button disabled.
+        ACTIONABLE statuses (Pending → Completed progression) open the
+        wizard. Of the dead-end statuses, Quarantined, ValidationFailed and
+        PartiallyCompleted show their reasons and Cancelled can be restored;
+        the rest (Failed) hide the button.
         """
         from services.import_status_map import (
             action_label_key, is_actionable_status,
@@ -1101,6 +1108,14 @@ class ImportPackagesPage(QWidget):
                 self._start_btn.setVisible(True)
                 self._start_btn.setEnabled(True)
                 self._start_btn.setText(tr("page.import_packages.action.view_validation_errors"))
+                self._start_btn.setToolTip("")
+                self._start_btn.adjustSize()
+
+            elif status_code == PkgStatus.PARTIALLY_COMPLETED:
+                # Read-only, but the reasons for the records left out can be viewed
+                self._start_btn.setVisible(True)
+                self._start_btn.setEnabled(True)
+                self._start_btn.setText(tr("page.import_packages.action.view_commit_errors"))
                 self._start_btn.setToolTip("")
                 self._start_btn.adjustSize()
 
@@ -1345,6 +1360,17 @@ class ImportPackagesPage(QWidget):
         if self._selected_card is not None:
             package_name = self._selected_card._data.get("package_name", "")
         ValidationErrorsDialog.show_for(
+            package_id, self.import_controller,
+            package_number=package_name, parent=self.window(),
+        )
+
+    def _show_commit_errors(self, package_id):
+        """Open why some records of a PartiallyCompleted package were not imported."""
+        from ui.components.dialogs.commit_errors_dialog import CommitErrorsDialog
+        package_name = ""
+        if self._selected_card is not None:
+            package_name = self._selected_card._data.get("package_name", "")
+        CommitErrorsDialog.show_for(
             package_id, self.import_controller,
             package_number=package_name, parent=self.window(),
         )

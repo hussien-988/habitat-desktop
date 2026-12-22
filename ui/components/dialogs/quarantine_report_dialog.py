@@ -2,6 +2,7 @@
 """Quarantine Report Dialog — explains why a package was rejected (quarantined)."""
 
 import json
+import re
 from typing import Dict, Any, List, Optional
 
 from PyQt5.QtCore import Qt, QPropertyAnimation, QEasingCurve
@@ -43,6 +44,40 @@ def _parse_vocab_issues(raw: Any) -> List[str]:
     except (ValueError, TypeError):
         logger.warning("Could not parse vocabularyCompatibilityIssues")
     return []
+
+
+_VOCAB_ISSUE = re.compile(
+    r"^(\w+): MAJOR version mismatch \(package v([\d.]+), server v([\d.]+)\)"
+)
+
+# LTR embedding keeps version numbers in order inside RTL text
+_LTR = "\u202a{}\u202c"
+
+
+def _version(text: str) -> tuple:
+    return tuple(int(p) for p in text.split(".") if p.isdigit())
+
+
+def blocking_vocab_issues(raw: Any) -> List[Dict[str, Any]]:
+    """The MAJOR mismatches (the ones that quarantine), with which side is newer.
+
+    Minor differences do not block the import and are left out.
+    """
+    out = []
+    for text in _parse_vocab_issues(raw):
+        m = _VOCAB_ISSUE.match(text.strip())
+        if m:
+            out.append({
+                "code": m[1], "package": m[2], "server": m[3],
+                "package_newer": _version(m[2]) > _version(m[3]),
+            })
+    return out
+
+
+def vocab_display_name(code: str) -> str:
+    key = f"import_vocab.{code}"
+    name = tr(key)
+    return code if name == key else name
 
 
 class QuarantineReportDialog(QDialog):
@@ -171,7 +206,7 @@ class QuarantineReportDialog(QDialog):
         self._issues_scroll = QScrollArea()
         self._issues_scroll.setWidgetResizable(True)
         self._issues_scroll.setFrameShape(QFrame.NoFrame)
-        self._issues_scroll.setMaximumHeight(ScreenScale.h(140))
+        self._issues_scroll.setMaximumHeight(ScreenScale.h(180))
         self._issues_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self._issues_container = QWidget()
         self._issues_container.setStyleSheet("background: transparent;")
@@ -263,25 +298,14 @@ class QuarantineReportDialog(QDialog):
         self._checklist_layout.addWidget(row)
 
     def _add_issue_row(self, text: str):
-        is_major = "MAJOR version mismatch" in text
-        tag = tr("quarantine_dialog.issue_blocking") if is_major else tr("quarantine_dialog.issue_info")
-        row = QLabel(f"• {text}  [{tag}]")
-        row.setFont(create_font(
-            size=9,
-            weight=FontManager.WEIGHT_SEMIBOLD if is_major else FontManager.WEIGHT_REGULAR,
-        ))
+        row = QLabel(f"• {text}")
+        row.setFont(create_font(size=9, weight=FontManager.WEIGHT_SEMIBOLD))
         row.setWordWrap(True)
         row.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        if is_major:
-            row.setStyleSheet(
-                "color: #7F1D1D; background: #FEF2F2;"
-                " border: 1px solid #FECACA; border-radius: 6px; padding: 4px 8px;"
-            )
-        else:
-            row.setStyleSheet(
-                "color: #6B7280; background: #F8FAFC;"
-                " border: 1px solid #E2E8F0; border-radius: 6px; padding: 4px 8px;"
-            )
+        row.setStyleSheet(
+            "color: #7F1D1D; background: #FEF2F2;"
+            " border: 1px solid #FECACA; border-radius: 6px; padding: 4px 8px;"
+        )
         self._issues_layout.addWidget(row)
 
     def _populate_values(self):
@@ -305,6 +329,14 @@ class QuarantineReportDialog(QDialog):
 
         # Category guidance
         guidance_key = _CATEGORY_GUIDANCE_KEYS.get(category, "quarantine_dialog.guidance_generic")
+        vocab_issues = blocking_vocab_issues(r.get("vocabularyCompatibilityIssues"))
+        if category == "VocabularyVersionMismatch" and vocab_issues:
+            # Which side has to be updated depends on which one is older
+            newer = [i["package_newer"] for i in vocab_issues]
+            if all(newer):
+                guidance_key = "quarantine_dialog.guidance_vocab_server_old"
+            elif any(newer):
+                guidance_key = "quarantine_dialog.guidance_vocab_mixed"
         self._guidance_lbl.setText(tr(guidance_key))
 
         # Integrity checklist — render only the flags present in the report.
@@ -324,13 +356,19 @@ class QuarantineReportDialog(QDialog):
         self._integrity_title_lbl.setVisible(any_check)
         self._checklist_container.setVisible(any_check)
 
-        # Vocabulary compatibility issues returned by the backend are diagnostic
-        # strings and are not localized. Hide this section to avoid showing
-        # untranslated exception messages in the UI.
+        # The blocking vocabulary mismatches, by vocabulary name and version.
+        # The backend's own lines are English diagnostics and are not shown.
         self._clear_layout(self._issues_layout)
-        self._issues_title_lbl.setText(tr("quarantine_dialog.issues_title"))
-        self._issues_title_lbl.setVisible(False)
-        self._issues_scroll.setVisible(False)
+        self._issues_title_lbl.setText(tr("quarantine_dialog.vocab_title"))
+        for issue in vocab_issues:
+            self._add_issue_row(tr(
+                "quarantine_dialog.vocab_row",
+                name=vocab_display_name(issue["code"]),
+                package=_LTR.format(issue["package"]),
+                server=_LTR.format(issue["server"]),
+            ))
+        self._issues_title_lbl.setVisible(bool(vocab_issues))
+        self._issues_scroll.setVisible(bool(vocab_issues))
 
         self._copy_btn.setText(tr("import_errors.copy_for_support"))
         self._copy_btn.adjustSize()
