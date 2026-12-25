@@ -2140,6 +2140,24 @@ AR_TRANSLATIONS = {
     "wizard.import.step_final_report": "التقرير النهائي",
     "wizard.import.confirm_commit_title": "تأكيد الإدخال",
     "wizard.import.confirm_commit_body": "سيتم إدخال البيانات المعتمدة إلى قاعدة البيانات الرئيسية. قد لا يمكن التراجع عن هذه العملية بسهولة. هل تريد المتابعة؟",
+    "building_updates_dialog.title": "مبانٍ تم تحديث معلوماتها في النظام",
+    "building_updates_dialog.intro": "بعض مباني هذه الحزمة تغيّرت معلوماتها في النظام. راجع الفروقات قبل إدخال البيانات.",
+    "building_updates_dialog.building": "المبنى {code}",
+    "building_updates_dialog.col_field": "المعلومة",
+    "building_updates_dialog.col_package": "في الحزمة",
+    "building_updates_dialog.col_system": "في النظام",
+    "building_updates_dialog.will_update": "سيتم تحديث نوع المبنى وحالته وأعداد مقاسمه وملاحظاته من الحزمة.",
+    "building_updates_dialog.confirm_same": "تأكدت من أن الحزمة تخص هذا المبنى",
+    "building_updates_dialog.cancel": "إلغاء",
+    "building_updates_dialog.continue": "متابعة الإدخال",
+    "building_updates_dialog.field.buildingCode": "رمز المبنى",
+    "building_updates_dialog.field.location": "الموقع",
+    "building_updates_dialog.field.buildingType": "نوع المبنى",
+    "building_updates_dialog.field.buildingStatus": "حالة المبنى",
+    "building_updates_dialog.field.numberOfPropertyUnits": "العدد الكلي للمقاسم",
+    "building_updates_dialog.field.numberOfApartments": "عدد المقاسم السكنية",
+    "building_updates_dialog.field.numberOfShops": "عدد المقاسم غير السكنية",
+    "building_updates_dialog.field.notes": "ملاحظات",
     "wizard.import.back_to_list": "العودة إلى قائمة الحزم",
     "wizard.import.cancel_reason_prompt": "يرجى إدخال سبب الإلغاء",
     "wizard.import.cancel_reason_title": "إلغاء الحزمة",
@@ -3799,6 +3817,8 @@ AR_TRANSLATIONS = {
 
     # wizard.step2
     "wizard.step2.result_count": "{count} نتيجة",
+    "wizard.step2.rows_per_page": "عدد الباحثين في الصفحة:",
+    "wizard.step2.page_of": "صفحة {page} من {total}",
 
     # wizard.step3
     "wizard.step3.units_count": "{count} مقاسم",

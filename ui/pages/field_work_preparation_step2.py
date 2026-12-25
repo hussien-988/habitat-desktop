@@ -7,7 +7,7 @@ import sys
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QFrame, QToolButton, QSizePolicy, QScrollArea,
-    QMenu, QAction,
+    QMenu, QAction, QPushButton,
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QSize, QPoint, QTimer
 from PyQt5.QtGui import QIcon, QColor
@@ -26,6 +26,17 @@ from services.translation_manager import tr, get_layout_direction, apply_label_a
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+_PAGE_SIZES = (10, 20, 50)
+
+_PAGE_BTN_STYLE = f"""
+    QPushButton {{
+        background: #F0F7FF; border: 1px solid #DDE3EA; border-radius: 6px;
+        color: {Colors.PRIMARY_BLUE}; font-size: 10pt;
+    }}
+    QPushButton:hover {{ background: #E0EFFF; }}
+    QPushButton:disabled {{ background: #F5F7FA; color: #C0C8D0; }}
+"""
 
 
 class _ResearcherCard(AnimatedCard):
@@ -171,110 +182,105 @@ class FieldWorkPreparationStep2(QWidget):
             'availability': None,
         }
 
-        self._all_researchers = []
-        self._researchers = []
+        self._researchers = []  # the page on screen
+        self._total_count = 0
+        self._current_page = 1
+        self._page_size = 20
+        self._request_id = 0  # only the reply to the latest request is shown
+
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(400)
+        self._search_debounce.timeout.connect(self._reload_from_first_page)
 
         self._setup_ui()
 
         from ui.components.loading_spinner import LoadingSpinnerOverlay
         self._spinner = LoadingSpinnerOverlay(self)
 
-        # Load researchers from API (non-blocking)
+        self._load_page()
+
+    # ── Loading ──
+
+    def _load_page(self):
+        """Fetch the current page with the current search and filter (non-blocking)."""
+        self._search_debounce.stop()
+        self._request_id += 1
+        request_id = self._request_id
+        availability = self._active_filters.get('availability')
+
+        self._prev_btn.setEnabled(False)
+        self._next_btn.setEnabled(False)
         self._spinner.show_loading(tr("wizard.step2.loading_researchers"))
-        self._researchers_worker = ApiWorker(self._fetch_researchers_from_db)
-        self._researchers_worker.finished.connect(self._on_researchers_loaded)
-        self._researchers_worker.error.connect(self._on_researchers_load_error)
+        self._researchers_worker = ApiWorker(
+            self._fetch_page,
+            self._current_page,
+            self._page_size,
+            self.researcher_search.text().strip(),
+            None if availability is None else availability == "available",
+        )
+        self._researchers_worker.finished.connect(
+            lambda result: self._on_page_loaded(request_id, result))
+        self._researchers_worker.error.connect(
+            lambda msg: self._on_page_load_error(request_id, msg))
         self._researchers_worker.start()
 
-    def _on_researchers_loaded(self, researchers):
-        """Handle successful researcher fetch."""
-        self._all_researchers = researchers or []
-        self._researchers = list(self._all_researchers)
+    def _reload_from_first_page(self):
+        self._current_page = 1
+        self._load_page()
+
+    def _on_page_loaded(self, request_id, result):
+        if request_id != self._request_id:
+            return
+        self._researchers, self._total_count = result
+        if not self._researchers and self._total_count and self._current_page > 1:
+            # The list got shorter since the last page was opened
+            self._current_page = self._total_pages()
+            self._load_page()
+            return
         self._update_cards()
+        self._scroll.verticalScrollBar().setValue(0)
         self._spinner.hide_loading()
 
-    def _on_researchers_load_error(self, error_msg):
-        """Handle failed researcher fetch."""
+    def _on_page_load_error(self, request_id, error_msg):
+        if request_id != self._request_id:
+            return
         logger.warning(f"Failed to load researchers: {error_msg}")
-        self._all_researchers = []
         self._researchers = []
+        self._total_count = 0
         self._update_cards()
         self._spinner.hide_loading()
         Toast.show_toast(self, tr("wizard.step2.err_load_researchers"), Toast.ERROR)
 
     @staticmethod
-    def _fetch_researchers_from_db():
-        """Fetch field collectors from BuildingAssignments API.
-
-        Returns list of dicts with full API data for each collector.
-        Runs in a background thread via ApiWorker.
-        """
-        try:
-            from services.api_client import get_api_client
-            api = get_api_client()
-            collectors = api.get_field_collectors()
-            items = collectors if isinstance(collectors, list) else collectors.get("items", []) if isinstance(collectors, dict) else []
-            researchers = []
-            for user in items:
-                user_id = user.get("id") or user.get("userId") or ""
-                display_name = (
+    def _fetch_page(page, page_size, search, is_available):
+        """Return (researchers of the page, total count). Runs in a worker thread."""
+        from services.api_client import get_api_client
+        result = get_api_client().get_field_collectors_page(
+            page=page, page_size=page_size, search=search, is_available=is_available,
+        )
+        researchers = []
+        for user in result.get("items") or []:
+            user_id = user.get("id") or ""
+            if not user_id:
+                continue
+            researchers.append({
+                'id': user_id,
+                'display_name': (
                     user.get("fullNameArabic")
                     or user.get("fullNameEnglish")
-                    or user.get("fullName")
                     or user.get("username")
-                    or user.get("userName")
                     or user_id
-                )
-                if user_id:
-                    researchers.append({
-                        'id': user_id,
-                        'display_name': display_name,
-                        'username': user.get("username", ""),
-                        'is_available': user.get("isAvailable", True),
-                        'active_assignments': user.get("activeAssignments", 0),
-                        'pending_transfers': user.get("pendingTransferCount", 0),
-                        'total_units': user.get("totalPropertyUnitsAssigned", 0),
-                        'tablet_id': user.get("assignedTabletId"),
-                        'team_name': user.get("teamName"),
-                    })
-            if researchers:
-                researchers.sort(key=lambda r: (not r['is_available'], r['active_assignments']))
-                return researchers
-        except Exception as e:
-            logger.warning(f"Failed to load field collectors from API: {e}")
-            try:
-                from services.api_client import get_api_client
-                api = get_api_client()
-                researchers = []
-                for role in ("field_researcher", "data_collector"):
-                    result = api.get_all_users(role=role, is_active=True)
-                    items = result.get("items", []) if isinstance(result, dict) else []
-                    for user in items:
-                        user_id = user.get("id") or user.get("userId") or ""
-                        display_name = (
-                            user.get("fullNameArabic")
-                            or user.get("fullName")
-                            or user.get("userName")
-                            or user_id
-                        )
-                        if user_id:
-                            researchers.append({
-                                'id': user_id,
-                                'display_name': display_name,
-                                'username': "",
-                                'is_available': True,
-                                'active_assignments': 0,
-                                'pending_transfers': 0,
-                                'total_units': 0,
-                                'tablet_id': None,
-                                'team_name': None,
-                            })
-                if researchers:
-                    return researchers
-            except Exception as fallback_err:
-                logger.warning(f"Fallback to Users API also failed: {fallback_err}")
-
-        return []
+                ),
+                'username': user.get("username", ""),
+                'is_available': user.get("isAvailable", True),
+                'active_assignments': user.get("activeAssignments", 0),
+                'pending_transfers': user.get("pendingTransferCount", 0),
+                'total_units': user.get("totalPropertyUnitsAssigned", 0),
+                'tablet_id': user.get("assignedTabletId"),
+                'team_name': user.get("teamName"),
+            })
+        return researchers, result.get("totalCount", len(researchers))
 
     def _setup_ui(self):
         """Setup UI - search card + table + selected card."""
@@ -348,7 +354,7 @@ class FieldWorkPreparationStep2(QWidget):
         else:
             search_icon_btn.setText("S")
 
-        search_icon_btn.clicked.connect(self._filter_and_update)
+        search_icon_btn.clicked.connect(self._reload_from_first_page)
 
         self.researcher_search = QLineEdit()
         self.researcher_search.setPlaceholderText(tr("wizard.step2.search_placeholder"))
@@ -364,7 +370,7 @@ class FieldWorkPreparationStep2(QWidget):
                 color: #1F2937;
             }
         """)
-        self.researcher_search.textChanged.connect(self._filter_and_update)
+        self.researcher_search.textChanged.connect(lambda _: self._search_debounce.start())
 
         sb.addWidget(self.researcher_search)
         sb.addWidget(search_icon_btn, 1)
@@ -419,6 +425,7 @@ class FieldWorkPreparationStep2(QWidget):
         self._cards_layout.addStretch()
 
         scroll.setWidget(self._scroll_content)
+        self._scroll = scroll
         cards_layout.addWidget(scroll, 1)
 
         # Empty state label
@@ -430,11 +437,40 @@ class FieldWorkPreparationStep2(QWidget):
         self._empty_label.setVisible(False)
         cards_layout.addWidget(self._empty_label)
 
-        # Footer with count
+        # Footer: count, page buttons, page size
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
         self.count_label = QLabel(tr("wizard.step2.result_count", count=0))
         self.count_label.setFont(create_font(size=10, weight=FontManager.WEIGHT_MEDIUM))
         self.count_label.setStyleSheet("color: #4B5563; background: transparent;")
-        cards_layout.addWidget(self.count_label)
+        footer.addWidget(self.count_label)
+        footer.addStretch()
+
+        self._prev_btn = self._make_page_button("\u276E", 34)
+        self._prev_btn.clicked.connect(lambda: self._go_to_page(self._current_page - 1))
+        footer.addWidget(self._prev_btn)
+
+        self._page_label = QLabel()
+        self._page_label.setFont(create_font(size=10, weight=FontManager.WEIGHT_MEDIUM))
+        self._page_label.setStyleSheet("color: #4B5563; background: transparent;")
+        self._page_label.setAlignment(Qt.AlignCenter)
+        self._page_label.setMinimumWidth(ScreenScale.w(90))
+        footer.addWidget(self._page_label)
+
+        self._next_btn = self._make_page_button("\u276F", 34)
+        self._next_btn.clicked.connect(lambda: self._go_to_page(self._current_page + 1))
+        footer.addWidget(self._next_btn)
+
+        footer.addStretch()
+        self._rows_label = QLabel(tr("wizard.step2.rows_per_page"))
+        self._rows_label.setFont(create_font(size=10, weight=FontManager.WEIGHT_MEDIUM))
+        self._rows_label.setStyleSheet("color: #4B5563; background: transparent;")
+        footer.addWidget(self._rows_label)
+
+        self._rows_btn = self._make_page_button(str(self._page_size), 44)
+        self._rows_btn.clicked.connect(self._show_page_size_menu)
+        footer.addWidget(self._rows_btn)
+        cards_layout.addLayout(footer)
 
         # Card state
         self._card_widgets: list = []
@@ -447,21 +483,57 @@ class FieldWorkPreparationStep2(QWidget):
 
         main_layout.addWidget(cards_container, 1)
 
+    # ── Pages ──
+
+    @staticmethod
+    def _make_page_button(text, width):
+        btn = QPushButton(text)
+        btn.setFixedSize(ScreenScale.w(width), ScreenScale.h(30))
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setStyleSheet(_PAGE_BTN_STYLE)
+        return btn
+
+    def _total_pages(self):
+        return max(1, -(-self._total_count // self._page_size))
+
+    def _go_to_page(self, page):
+        if 1 <= page <= self._total_pages():
+            self._current_page = page
+            self._load_page()
+
+    def _show_page_size_menu(self):
+        menu = self._make_menu()
+        for size in _PAGE_SIZES:
+            action = menu.addAction(str(size))
+            action.setEnabled(size != self._page_size)
+            action.triggered.connect(lambda checked, s=size: self._set_page_size(s))
+        menu.adjustSize()
+        # Opens upwards: the footer sits at the bottom of the page
+        menu.exec_(self._rows_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+
+    def _set_page_size(self, size):
+        self._page_size = size
+        self._rows_btn.setText(str(size))
+        self._reload_from_first_page()
+
+    def _update_footer(self):
+        self.count_label.setText(tr("wizard.step2.result_count", count=self._total_count))
+        self._page_label.setText(tr(
+            "wizard.step2.page_of", page=self._current_page, total=self._total_pages()))
+        self._prev_btn.setEnabled(self._current_page > 1)
+        self._next_btn.setEnabled(self._current_page < self._total_pages())
+
     # ── Cards ──
 
     def _update_cards(self):
-        """Populate cards with filtered researchers."""
+        """Show the researchers of the current page."""
         self._clear_cards()
+        self._update_footer()
 
         researchers = self._researchers
-        total = len(researchers)
-
-        if total == 0:
-            self._empty_label.setVisible(True)
-            self.count_label.setText(tr("wizard.step2.result_count", count=0))
+        self._empty_label.setVisible(not researchers)
+        if not researchers:
             return
-
-        self._empty_label.setVisible(False)
 
         for researcher in researchers:
             card = _ResearcherCard(researcher, parent=self._scroll_content)
@@ -474,18 +546,10 @@ class FieldWorkPreparationStep2(QWidget):
             self._card_widgets.append(card)
             self._cards_layout.insertWidget(self._cards_layout.count() - 1, card)
 
-        self.count_label.setText(tr("wizard.step2.result_count", count=total))
-
         # Animate entrance
         if self._card_widgets:
             stagger_fade_in(self._card_widgets)
             self._shimmer_timer.start()
-
-        # Verify selection still exists
-        if self._selected_researcher:
-            selected_id = self._selected_researcher['id']
-            if not any(r['id'] == selected_id for r in researchers):
-                self._selected_researcher = None
 
     def _clear_cards(self):
         """Remove all researcher cards."""
@@ -532,42 +596,7 @@ class FieldWorkPreparationStep2(QWidget):
 
     # ── Search & Filter ──
 
-    def _filter_and_update(self):
-        """Apply search text + filters and refresh cards."""
-        search_text = self.researcher_search.text().strip().lower()
-
-        filtered = list(self._all_researchers)
-
-        # Text search (by name or username)
-        if search_text:
-            filtered = [
-                r for r in filtered
-                if search_text in r['display_name'].lower()
-                or search_text in (r.get('username') or '').lower()
-            ]
-
-        # Availability filter
-        avail_filter = self._active_filters.get('availability')
-        if avail_filter == "available":
-            filtered = [r for r in filtered if r['is_available']]
-        elif avail_filter == "unavailable":
-            filtered = [r for r in filtered if not r['is_available']]
-
-        self._researchers = filtered
-        self._update_cards()
-
-    def _show_filter_menu(self, column_index):
-        """Build and display filter menu for availability."""
-        unique_values = set()
-        filter_key = None
-
-        if column_index == 2:
-            filter_key = 'availability'
-            unique_values = {"available", "unavailable"}
-
-        if not unique_values:
-            return
-
+    def _make_menu(self):
         menu = QMenu(self)
         menu.setLayoutDirection(get_layout_direction())
         menu.setStyleSheet(f"""
@@ -588,6 +617,21 @@ class FieldWorkPreparationStep2(QWidget):
                 color: {Colors.PRIMARY_BLUE};
             }}
         """)
+        return menu
+
+    def _show_filter_menu(self, column_index):
+        """Build and display filter menu for availability."""
+        unique_values = set()
+        filter_key = None
+
+        if column_index == 2:
+            filter_key = 'availability'
+            unique_values = {"available", "unavailable"}
+
+        if not unique_values:
+            return
+
+        menu = self._make_menu()
 
         clear_action = QAction(tr("wizard.step2.show_all"), self)
         clear_action.triggered.connect(lambda: self._apply_filter(filter_key, None))
@@ -619,7 +663,7 @@ class FieldWorkPreparationStep2(QWidget):
     def _apply_filter(self, filter_key, filter_value):
         """Apply a filter and refresh."""
         self._active_filters[filter_key] = filter_value
-        self._filter_and_update()
+        self._reload_from_first_page()
 
     def get_selected_researcher(self):
         """Get selected researcher info."""
@@ -643,9 +687,7 @@ class FieldWorkPreparationStep2(QWidget):
         # Empty state
         self._empty_label.set_title(tr("wizard.step2.no_matching_collectors"))
 
-        # Footer count label
-        count = len(self._researchers)
-        self.count_label.setText(tr("wizard.step2.result_count", count=count))
+        self._rows_label.setText(tr("wizard.step2.rows_per_page"))
 
-        # Re-populate cards to update text
+        # Re-populate cards and footer to update text
         self._update_cards()

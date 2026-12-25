@@ -2140,6 +2140,24 @@ EN_TRANSLATIONS = {
     "wizard.import.step_final_report": "Final Report",
     "wizard.import.confirm_commit_title": "Confirm Import",
     "wizard.import.confirm_commit_body": "Approved data will be committed to the main database. This operation may not be easily reversible. Do you want to continue?",
+    "building_updates_dialog.title": "Buildings updated in the system",
+    "building_updates_dialog.intro": "Some buildings of this package were changed in the system. Review the differences before importing.",
+    "building_updates_dialog.building": "Building {code}",
+    "building_updates_dialog.col_field": "Information",
+    "building_updates_dialog.col_package": "In the package",
+    "building_updates_dialog.col_system": "In the system",
+    "building_updates_dialog.will_update": "The building's type, status, unit counts and notes will be updated from the package.",
+    "building_updates_dialog.confirm_same": "I have checked that the package belongs to this building",
+    "building_updates_dialog.cancel": "Cancel",
+    "building_updates_dialog.continue": "Continue import",
+    "building_updates_dialog.field.buildingCode": "Building code",
+    "building_updates_dialog.field.location": "Location",
+    "building_updates_dialog.field.buildingType": "Building type",
+    "building_updates_dialog.field.buildingStatus": "Building status",
+    "building_updates_dialog.field.numberOfPropertyUnits": "Total units",
+    "building_updates_dialog.field.numberOfApartments": "Residential units",
+    "building_updates_dialog.field.numberOfShops": "Non-residential units",
+    "building_updates_dialog.field.notes": "Notes",
     "wizard.import.back_to_list": "Back to packages",
     "wizard.import.cancel_reason_prompt": "Please enter a cancellation reason",
     "wizard.import.cancel_reason_title": "Cancel Package",
@@ -3794,6 +3812,8 @@ EN_TRANSLATIONS = {
 
     # wizard.step2
     "wizard.step2.result_count": "{count} results",
+    "wizard.step2.rows_per_page": "Researchers per page:",
+    "wizard.step2.page_of": "Page {page} of {total}",
 
     # wizard.step3
     "wizard.step3.units_count": "{count} units",
