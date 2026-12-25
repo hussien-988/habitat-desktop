@@ -134,6 +134,7 @@ class _DetailsHeader(QWidget):
     back_clicked = pyqtSignal()
     edit_clicked = pyqtSignal()
     cancel_clicked = pyqtSignal()
+    history_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -208,6 +209,13 @@ class _DetailsHeader(QWidget):
         row1.addWidget(self._num_label)
 
         row1.addStretch()
+
+        # Change history of this claim
+        from ui.components.record_history_widgets import make_history_button
+        self._history_btn = make_history_button()
+        self._history_btn.clicked.connect(self.history_clicked.emit)
+        row1.addWidget(self._history_btn)
+        self._history_btn.setVisible(False)
 
         # Cancel button (hidden by default)
         self._cancel_btn = QPushButton(tr("page.claim_details.cancel"))
@@ -350,7 +358,12 @@ class _DetailsHeader(QWidget):
     def set_edit_text(self, text):
         self._edit_btn.setText(text)
 
+    def set_history_visible(self, visible: bool):
+        self._history_btn.setVisible(visible)
+
     def update_texts(self):
+        from ui.components.record_history_widgets import retranslate_history_button
+        retranslate_history_button(self._history_btn)
         self._cancel_btn.setText(tr("page.claim_details.cancel"))
         self._num_label.setAlignment(
             Qt.AlignRight | Qt.AlignVCenter
@@ -482,6 +495,7 @@ class ClaimDetailsPage(QWidget):
 
     back_requested = pyqtSignal()
     edit_requested = pyqtSignal(str)
+    history_requested = pyqtSignal(dict)  # payload of RecordHistoryPage.refresh
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -538,6 +552,7 @@ class ClaimDetailsPage(QWidget):
         self._header.back_clicked.connect(self.back_requested.emit)
         self._header.edit_clicked.connect(self._on_edit_or_save_clicked)
         self._header.cancel_clicked.connect(self._on_cancel_edit)
+        self._header.history_clicked.connect(self._on_history_clicked)
         main_layout.addWidget(self._header)
         main_layout.addSpacing(16)
 
@@ -822,6 +837,7 @@ class ClaimDetailsPage(QWidget):
             highlight_ref = getattr(self, "_highlight_ref", "") or ""
             highlight = bool(highlight_ref) and highlight_ref == claim_number
             self._header.set_claim_info(claim_number, badges, highlight=highlight)
+            self._header.set_history_visible(bool(self._claim_id))
         except Exception as e:
             logger.error(f"Error populating header: {e}")
             self._failed_sections.append("الترويسة")
@@ -2324,6 +2340,29 @@ class ClaimDetailsPage(QWidget):
         logger.warning(f"Failed to reload claim data: {error_msg}")
 
     # -- Language --
+
+    def _on_history_clicked(self):
+        """Change history of this claim, with its claimant and unit beside it."""
+        if not self._claim_id or self._is_editing:
+            return
+        claim = self._claim_data
+        number = str(claim.get("claimNumber") or "")
+        related = []
+        person = self._person_data or {}
+        pid = person.get("id") or claim.get("primaryClaimantId")
+        name = (person.get("fullNameArabic") or " ".join(
+            str(person.get(k) or "") for k in ("firstNameArabic", "fatherNameArabic", "familyNameArabic")).strip()
+            or claim.get("primaryClaimantName") or "")
+        if pid:
+            related.append((name, "Person", str(pid)))
+        unit = self._unit_data or {}
+        uid = unit.get("id") or claim.get("propertyUnitId")
+        if uid:
+            related.append((str(unit.get("unitIdentifier") or ""), "PropertyUnit", str(uid)))
+        self.history_requested.emit({
+            "scope": "record", "kind": "Claim", "record_id": str(self._claim_id), "identifier": number,
+            "origin_kind": "Claim", "origin_identifier": number, "related": related,
+        })
 
     def update_language(self, is_arabic: bool):
         direction = get_layout_direction()

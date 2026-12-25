@@ -488,6 +488,7 @@ class Navbar(QFrame):
             "navbar.tab.case_management",
             "navbar.tab.import",
             "navbar.tab.field_assignment",
+            "navbar.tab.audit_log",
         ]
         tab_titles = [tr(key) for key in self._tab_keys]
 
@@ -821,8 +822,8 @@ class Navbar(QFrame):
     # -- Role-based Visibility --
 
     TAB_PERMISSIONS = {
-        "admin":            [0, 1, 2, 3],
-        "data_manager":     [0, 1, 2, 3],
+        "admin":            [0, 1, 2, 3, 4],
+        "data_manager":     [0, 1, 2, 3, 4],
         "office_clerk":     [0],
         "field_supervisor": [3],
         "field_researcher": [],

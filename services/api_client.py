@@ -4499,6 +4499,88 @@ class TRRCMSApiClient:
         body = {"reason": justification}
         return self._request("POST", f"/v1/conflicts/{conflict_id}/escalate", json_data=body)
 
+    # ==================== Record history (audit trail) ====================
+
+    def get_record_history(
+        self,
+        path_segment: str,
+        record_id: str,
+        page_number: int = 1,
+        page_size: int = 50,
+        include_related: bool = True,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Change history of a building, property unit, person or claim, newest first.
+
+        Endpoint: GET /api/v1/{Buildings|PropertyUnits|Persons|Claims}/{id}/history
+        `from_date` / `to_date` are UTC ISO strings.
+        """
+        params: Dict[str, Any] = {
+            "pageNumber": page_number,
+            "pageSize": page_size,
+            "includeRelated": "true" if include_related else "false",
+        }
+        if from_date:
+            params["fromDate"] = from_date
+        if to_date:
+            params["toDate"] = to_date
+        return self._request("GET", f"/v1/{path_segment}/{record_id}/history", params=params)
+
+    # -- System audit log (Administrator / Data Manager: CanViewAuditLogs) --
+
+    def get_audit_logs(self, query: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """
+        System log, newest first, paged.
+
+        Endpoint: GET /api/v1/audit
+        `query`: fromDate, toDate, usernameContains, entityType, actionType
+        (one code or a list, sent as repeated parameters), actionResult,
+        pageNumber, pageSize. Empty values are left out.
+        """
+        return self._request("GET", "/v1/audit", params=self._audit_params(query))
+
+    def get_audit_security(self, query: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """
+        Security events only, paged (the server keeps isSecuritySensitive=true).
+
+        Endpoint: GET /api/v1/audit/security
+        """
+        return self._request("GET", "/v1/audit/security", params=self._audit_params(query))
+
+    def get_audit_stats(self, from_date: Optional[str] = None, to_date: Optional[str] = None,
+                        top_users_limit: int = 5) -> Dict[str, Any]:
+        """
+        Totals over a window: by action type, by result, unique users, top users.
+
+        Endpoint: GET /api/v1/audit/stats
+        """
+        params: Dict[str, Any] = {"topUsersLimit": top_users_limit}
+        if from_date:
+            params["fromDate"] = from_date
+        if to_date:
+            params["toDate"] = to_date
+        return self._request("GET", "/v1/audit/stats", params=params)
+
+    def get_entity_audit_log(self, entity_type: str, entity_id: str) -> List[Dict[str, Any]]:
+        """
+        Every system-log entry of one record, no paging.
+
+        Endpoint: GET /api/v1/audit/entity/{type}/{id}
+        """
+        data = self._request("GET", f"/v1/audit/entity/{entity_type}/{entity_id}")
+        return data if isinstance(data, list) else []
+
+    @staticmethod
+    def _audit_params(query: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        params: Dict[str, Any] = {}
+        for key, value in (query or {}).items():
+            if value is None or value == "" or value == []:
+                continue
+            params[key] = [str(v) for v in value] if isinstance(value, (list, tuple)) else value
+        return params
+
 _api_client_instance: Optional[TRRCMSApiClient] = None
 
 

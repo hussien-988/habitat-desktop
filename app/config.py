@@ -295,6 +295,7 @@ class Pages:
     CLAIM_COMPARISON = "claim_comparison"
     FIELD_ASSIGNMENT = "field_assignment"
     AUDIT = "audit"
+    RECORD_HISTORY = "record_history"  # change history page (from survey details / general log)
     SYNC_DATA = "sync_data"
     IMPORT_WIZARD = "import_wizard"
     IMPORT_PACKAGES = "import_packages"

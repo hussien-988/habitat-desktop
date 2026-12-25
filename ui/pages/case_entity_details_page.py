@@ -231,6 +231,7 @@ class _CaseEntityHeader(QWidget):
     toggle_editable_clicked = pyqtSignal()
     revisit_clicked = pyqtSignal()
     print_clicked = pyqtSignal()
+    history_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -298,6 +299,13 @@ class _CaseEntityHeader(QWidget):
         row1.addWidget(self._num_label)
 
         row1.addStretch()
+
+        # Change history of the property unit of this case
+        from ui.components.record_history_widgets import make_history_button
+        self._history_btn = make_history_button()
+        self._history_btn.clicked.connect(self.history_clicked.emit)
+        row1.addWidget(self._history_btn)
+        self._history_btn.setVisible(False)
 
         # Toggle editable button (admin/data_manager only)
         self._toggle_editable_btn = QPushButton(tr("page.case_entity.lock_editing"))
@@ -453,9 +461,14 @@ class _CaseEntityHeader(QWidget):
         self._print_btn.setVisible(visible)
         self._revisit_btn.setVisible(visible)
 
+    def set_history_visible(self, visible: bool):
+        self._history_btn.setVisible(visible)
+
     def update_texts(self):
         """Update texts and layout direction for language change."""
         self.setLayoutDirection(get_layout_direction())
+        from ui.components.record_history_widgets import retranslate_history_button
+        retranslate_history_button(self._history_btn)
         self._revisit_btn.setText(tr("page.case_entity.revisit"))
         self._print_btn.setText(tr("print.case.button"))
         is_rtl = get_layout_direction() == Qt.RightToLeft
@@ -687,6 +700,7 @@ class CaseEntityDetailsPage(QWidget):
     survey_clicked = pyqtSignal(str)
     toggle_editable_requested = pyqtSignal(str, bool)  # case_id, new_value
     revisit_requested = pyqtSignal(dict)  # case data for revisit flow
+    history_requested = pyqtSignal(dict)  # payload of RecordHistoryPage.refresh
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -725,6 +739,7 @@ class CaseEntityDetailsPage(QWidget):
         self._header.toggle_editable_clicked.connect(self._on_toggle_editable)
         self._header.revisit_clicked.connect(self._on_revisit)
         self._header.print_clicked.connect(self._on_print)
+        self._header.history_clicked.connect(self._on_history_clicked)
         main_layout.addWidget(self._header)
         main_layout.addSpacing(16)
 
@@ -1106,6 +1121,7 @@ class CaseEntityDetailsPage(QWidget):
             badges.append((opened, "#F8FAFC", "#64748B"))
 
         self._header.set_case_info(case_number, badges)
+        self._header.set_history_visible(bool(getattr(self._case, "property_unit_id", None)))
         self._header.update_editable_state(self._case.is_editable)
         self._header.set_actions_visible(self._show_actions)
     def _get_latest_survey_date(self) -> str:
@@ -1465,6 +1481,27 @@ class CaseEntityDetailsPage(QWidget):
         if self._case:
             self._case.is_editable = is_editable
             self._populate_header()
+
+    def _on_history_clicked(self):
+        """Change history of the case's property unit, its building and
+        claims beside it."""
+        unit_id = str(getattr(self._case, "property_unit_id", None) or "")
+        if not unit_id:
+            return
+        ud = self._unit_details or {}
+        bd = self._building_details or {}
+        unit_no = str(ud.get("unitIdentifier") or ud.get("unitNumber") or "")
+        related = []
+        if bd.get("id"):
+            related.append((str(bd.get("buildingCode") or bd.get("buildingId") or ""), "Building", str(bd["id"])))
+        for claim in self._claim_details or []:
+            if claim.get("id"):
+                related.append((str(claim.get("claimNumber") or ""), "Claim", str(claim["id"])))
+        self.history_requested.emit({
+            "scope": "record", "kind": "PropertyUnit", "record_id": unit_id, "identifier": unit_no,
+            "origin_kind": "Case", "origin_identifier": self._case.case_number or self._case.id[:16],
+            "related": related,
+        })
 
     def update_language(self, is_arabic=True):
         """Re-apply RTL direction and refresh all text for language change."""
