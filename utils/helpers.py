@@ -151,6 +151,14 @@ def sanitize_filename(filename: str) -> str:
     return filename
 
 
+def file_name_from_disposition(header: str) -> str:
+    """The file name in a Content-Disposition header, or an empty string."""
+    from email.message import Message
+    message = Message()
+    message["Content-Disposition"] = header or "attachment"
+    return message.get_filename() or ""
+
+
 def sniff_file_extension(path: str) -> Optional[str]:
     """Detect a file's extension from its magic bytes.
 
@@ -430,8 +438,9 @@ def download_building_document_file(document_id: str, file_name: str = "") -> Op
     unreliable (often application/octet-stream), so the real type is detected
     from the downloaded bytes and the cached file is given the matching
     extension — guaranteeing the OS opens it with the right app. Cached by
-    document_id to avoid re-downloading. ``file_name`` is only a fallback for
-    the extension when the content can't be sniffed. Returns the path or None.
+    document_id to avoid re-downloading. The server's file name, then
+    ``file_name``, give the extension when the content can't be sniffed (Office
+    files, for example). Returns the path or None.
     """
     if not document_id:
         return None
@@ -454,8 +463,9 @@ def download_building_document_file(document_id: str, file_name: str = "") -> Op
     raw_path = os.path.join(cache_dir, f"{document_id}.part")
     from services.api_client import get_api_client
     api = get_api_client()
+    response_info = {}
     try:
-        if not api.download_building_document(document_id, raw_path):
+        if not api.download_building_document(document_id, raw_path, response_info):
             return None
     except Exception as e:
         _logger.warning(
@@ -468,6 +478,7 @@ def download_building_document_file(document_id: str, file_name: str = "") -> Op
 
     ext = (
         sniff_file_extension(raw_path)
+        or os.path.splitext(sanitize_filename(response_info.get("file_name") or ""))[1]
         or os.path.splitext(sanitize_filename(file_name or ""))[1]
         or ".bin"
     )

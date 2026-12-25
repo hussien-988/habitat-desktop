@@ -1719,14 +1719,19 @@ class TRRCMSApiClient:
             logger.warning(f"Failed to fetch building document {document_id}: {e}")
             return None
 
-    def download_building_document(self, document_id: str, save_path: str) -> bool:
+    def download_building_document(
+        self, document_id: str, save_path: str, response_info: Optional[Dict[str, str]] = None
+    ) -> bool:
         """Download a building document binary to save_path.
+
+        ``response_info`` receives the server's name for the file as "file_name".
 
         Endpoint: GET /v1/building-documents/{id}/download
         Returns True on success, False on failure (including 404 when the file
         is missing on the server, e.g. metadata-only imports).
         """
         import os as _os
+        from utils.helpers import file_name_from_disposition
         if not document_id:
             raise ValueError("document_id is required")
         endpoint = f"/v1/building-documents/{document_id}/download"
@@ -1756,6 +1761,9 @@ class TRRCMSApiClient:
                 parent = _os.path.dirname(save_path)
                 if parent:
                     _os.makedirs(parent, exist_ok=True)
+                if response_info is not None:
+                    response_info["file_name"] = file_name_from_disposition(
+                        resp.headers.get("Content-Disposition", ""))
                 with open(save_path, "wb") as f:
                     for chunk in resp.iter_content(chunk_size=8192):
                         if chunk:
@@ -1908,6 +1916,23 @@ class TRRCMSApiClient:
     def get_field_collectors(self) -> List[Dict[str, Any]]:
         """Get available field collectors."""
         return self._request("GET", "/v1/BuildingAssignments/field-collectors")
+
+    def get_field_collectors_page(
+        self,
+        page: int = 1,
+        page_size: int = 20,
+        search: str = "",
+        is_available: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Get one page of field collectors; search and filter cover all pages."""
+        params: Dict[str, Any] = {"page": page, "pageSize": page_size}
+        if search:
+            params["searchTerm"] = search
+        if is_available is not None:
+            params["isAvailable"] = "true" if is_available else "false"
+        return self._request(
+            "GET", "/v2/buildingassignments/field-collectors", params=params
+        )
 
     def get_field_collector_assignments(
         self, collector_id: str

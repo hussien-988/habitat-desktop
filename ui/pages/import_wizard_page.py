@@ -1092,15 +1092,7 @@ class ImportWizardPage(QWidget):
 
         elif self.current_step == 2:
             # Approve and Import Data — irreversible; confirm first.
-            from ui.error_handler import ErrorHandler
-            confirmed = ErrorHandler.confirm(
-                self,
-                tr("wizard.import.confirm_commit_body"),
-                tr("wizard.import.confirm_commit_title"),
-            )
-            if not confirmed:
-                return
-            self._transition_commit_to_report()
+            self._confirm_commit()
 
         elif self.current_step == 3:
             if self._current_package_status == _PkgStatus.FAILED:
@@ -1108,6 +1100,37 @@ class ImportWizardPage(QWidget):
             else:
                 # Terminal state — leave the wizard.
                 self.cancelled.emit()
+
+    def _confirm_commit(self):
+        """Ask before the commit, showing buildings that changed in the system."""
+        pkg_id = self._current_package_id
+
+        def on_report(result):
+            if pkg_id != self._current_package_id:
+                return
+            self._set_buttons_enabled(True)
+            if not result.success:
+                self._show_result_error(result, fallback_context="load_report")
+                return
+            updates = (result.data or {}).get("buildingUpdates") or []
+            if updates:
+                from ui.components.dialogs.building_updates_dialog import BuildingUpdatesDialog
+                confirmed = BuildingUpdatesDialog.confirm(updates, parent=self)
+            else:
+                from ui.error_handler import ErrorHandler
+                confirmed = ErrorHandler.confirm(
+                    self,
+                    tr("wizard.import.confirm_commit_body"),
+                    tr("wizard.import.confirm_commit_title"),
+                )
+            if confirmed:
+                self._transition_commit_to_report()
+
+        self._run_api(
+            lambda: self.import_controller.get_validation_report(pkg_id),
+            on_report,
+            loading_msg=tr("wizard.import.loading_checking_status"),
+        )
 
     # -- State-aware routing --------------------------------------------------
 
