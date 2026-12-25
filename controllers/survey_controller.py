@@ -531,6 +531,8 @@ class SurveyController:
                     "survey_contact_person_id": contact_person_id or "",
                     # For an obstructed survey this is the reason it could not be done
                     "survey_notes": (detail.get("notes") or "").strip(),
+                    # Claims of this survey (its change history covers them)
+                    "survey_claim_ids": [c.get("id") for c in survey_claims if c.get("id")],
                 },
                 "building": building_data,
                 "unit": unit_data,

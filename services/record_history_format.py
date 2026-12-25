@@ -2,7 +2,7 @@
 """Turn the backend's record-history entries into display-ready rows.
 
 Source: GET /api/v1/{Buildings|PropertyUnits|Persons|Claims}/{id}/history
-(backend branch feature/audit-trail, docs/AuditTrail_Desktop_Guide.md).
+(backend docs/AuditTrail_Desktop_Guide.md).
 
 Pure functions, no widgets, so the rules of the guide can be tested on
 their own:
@@ -15,13 +15,14 @@ their own:
 """
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from services.translation_manager import is_rtl, tr
 
-# The four records that have a history screen, and their API path segment.
+# The four records that have a history, and their API path segment.
 RECORD_KINDS = ("Building", "PropertyUnit", "Person", "Claim")
 KIND_PATH = {
     "Building": "Buildings",
@@ -55,6 +56,9 @@ EMPTY = "—"
 _LRE, _RLE, _PDF = "\u202a", "\u202b", "\u202c"
 _RLM, _LRM = "\u200f", "\u200e"
 
+# Periods of the page: key -> days back from today (None = everything).
+PERIOD_DAYS = {"all": None, "today": 0, "week": 6, "month": 29}
+
 
 # ---------------------------------------------------------------- helpers
 
@@ -74,6 +78,20 @@ def rtl(text: str) -> str:
     return f"{_RLE}{text}{_PDF}" if text else text
 
 
+_LATIN_RUN = re.compile(r"[!-~]*[A-Za-z0-9][!-~]*")
+
+
+def ident(text: str) -> str:
+    """A code stays left-to-right; an Arabic name stays right-to-left inside English text."""
+    if not text:
+        return ""
+    if text.isascii():
+        return ltr(text)
+    # Latin parts of a mixed name ('عقد 2026-scan.pdf') keep their own order.
+    text = _LATIN_RUN.sub(lambda m: ltr(m.group(0)), text)
+    return text if is_rtl() else rtl(text)
+
+
 def line(text: str) -> str:
     """Start a label with the UI direction mark, so a leading code or
     name does not flip the paragraph."""
@@ -82,6 +100,12 @@ def line(text: str) -> str:
 
 def entity_name(entity_type: str) -> str:
     return _tr_or(f"record_history.entity.{entity_type}", entity_type or "")
+
+
+def record_title(kind: str, identifier: str) -> str:
+    """'المقسم 3', 'الشخص سامر الأحمد': a record as the application names it."""
+    name = _tr_or(f"record_history.kind.{kind}", entity_name(kind))
+    return f"{name} {ident(identifier)}".strip() if identifier else name
 
 
 def field_name(name: str) -> str:
@@ -130,18 +154,6 @@ def to_local(dt: Optional[datetime]) -> Optional[datetime]:
     return dt.astimezone() if dt else None
 
 
-def local_day_bounds_utc(start: date, end: date) -> Tuple[str, str]:
-    """UTC strings covering whole local days start..end, for fromDate/toDate."""
-    tz = datetime.now().astimezone().tzinfo
-    begin = datetime(start.year, start.month, start.day, tzinfo=tz)
-    finish = datetime(end.year, end.month, end.day, tzinfo=tz) + timedelta(days=1) - timedelta(seconds=1)
-
-    def fmt(d: datetime) -> str:
-        return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    return fmt(begin), fmt(finish)
-
-
 def format_date_only(d: date) -> str:
     return d.strftime("%d/%m/%Y")
 
@@ -163,22 +175,12 @@ def day_label(day: date, today: Optional[date] = None) -> str:
     return ltr(format_date_only(day))
 
 
-def relative_time(dt: datetime, now: Optional[datetime] = None) -> str:
-    """Short time for the card: 'just now', 'n min ago', 'n h ago' today, else HH:MM."""
-    now = now or datetime.now().astimezone()
-    seconds = (now - dt).total_seconds()
-    if seconds < 0:
-        return ltr(format_time(dt))
-    if seconds < 60:
-        return tr("record_history.time.just_now")
-    if seconds < 3600:
-        return _counted("record_history.time.minutes_ago", int(seconds // 60))
-    if dt.date() == now.date():
-        return _counted("record_history.time.hours_ago", int(seconds // 3600))
-    return ltr(format_time(dt))
+def when_label(dt: datetime, today: Optional[date] = None) -> str:
+    """'اليوم 11:20', 'أمس 14:05', '22/12/2026 09:02'."""
+    return f"{day_label(dt.date(), today)} {ltr(format_time(dt))}"
 
 
-def _counted(key: str, count: int) -> str:
+def counted(key: str, count: int) -> str:
     """Arabic plural forms: 1, 2, 3-10, 11+ ('_one', '_two', '_few', '_many')."""
     if count == 1:
         form = "one"
@@ -201,12 +203,11 @@ def _format_date_value(raw) -> Optional[str]:
         except ValueError:
             return None
         return ltr(format_date_only(d))
-    local = to_local(dt)
     # A date without a time of day (birth date, issue date...) is stored as
     # midnight: show the day only, read in UTC so it never shifts a day.
     if dt.hour == 0 and dt.minute == 0 and dt.second == 0:
         return ltr(format_date_only(dt.date()))
-    return ltr(format_date_time(local))
+    return ltr(format_date_time(to_local(dt)))
 
 
 def format_value(value, display, value_type: str, field_name_: str) -> str:
@@ -285,12 +286,11 @@ class HistoryEntry:
     entity_id: str
     identifier: str
     is_related: bool
-    user_id: str
     user_name: str
     user_role: str
     cause_text: str
+    conflict_text: str
     correlation_id: str
-    title: str
     changes: List[ChangeRow] = field(default_factory=list)
     # Link to this entry's own record when it is another record with a history.
     record_link: Optional[Tuple[str, str]] = None
@@ -316,6 +316,17 @@ class HistoryCard:
     def change_count(self) -> int:
         return sum(len(e.changes) for e in self.entries)
 
+    def fields(self) -> List[str]:
+        """Labels of the fields an edit changed (not the values filled by a create)."""
+        out: List[str] = []
+        for e in self.entries:
+            if e.action_kind != "update":
+                continue
+            for c in e.changes:
+                if c.label not in out:
+                    out.append(c.label)
+        return out
+
 
 def cause_text(entry: dict) -> str:
     cause = entry.get("cause")
@@ -330,24 +341,25 @@ def cause_text(entry: dict) -> str:
     return ""
 
 
+def conflict_text(entry: dict) -> str:
+    """The reviewer's decision behind a merge: number, decision and reason."""
+    decision = entry.get("conflictDecision") or {}
+    number = decision.get("conflictNumber") or ""
+    if not number:
+        return ""
+    action = (decision.get("actionNameAr") if is_rtl() else decision.get("actionName")) or ""
+    text = tr("record_history.conflict.head", number=ltr(number), action=action).strip()
+    reason = (decision.get("reason") or "").strip()
+    if reason:
+        text += tr("record_history.list_sep") + tr("record_history.conflict.reason", reason=reason)
+    return text
+
+
 def user_display(entry: dict) -> str:
-    if not entry.get("userId") and not entry.get("username"):
+    username = entry.get("username") or ""
+    if username == "System" or (not entry.get("userId") and not username):
         return tr("record_history.user.system")
-    return entry.get("userFullName") or entry.get("username") or tr("record_history.user.unknown")
-
-
-def build_title(entry: dict) -> str:
-    """'{action} {record type} «{identifier}» — {user}' per the guide."""
-    action = action_name(entry)
-    kind = entity_name(entry.get("entityType") or "")
-    ident = entry.get("entityIdentifier") or ""
-    name = user_display(entry)
-    if ident:
-        ident_text = ltr(ident) if ident.isascii() else ident
-        head = tr("record_history.title.with_id", action=action, entity=kind, identifier=ident_text)
-    else:
-        head = tr("record_history.title.no_id", action=action, entity=kind)
-    return line(tr("record_history.title.by", head=head, user=rtl(name) if not is_rtl() and not name.isascii() else name))
+    return entry.get("userFullName") or username or tr("record_history.user.unknown")
 
 
 def build_changes(entry: dict) -> List[ChangeRow]:
@@ -362,13 +374,13 @@ def build_changes(entry: dict) -> List[ChangeRow]:
         if name in _GEOMETRY_FIELDS and show_old and show_new:
             # An edited outline: the guide asks for a sentence, not the WKT.
             rows.append(ChangeRow(
-                field=name, label=line(field_name(name)), old_text="",
-                new_text=tr("record_history.value.geometry"), show_old=False, show_new=True,
+                field=name, label=field_name(name), old_text=EMPTY,
+                new_text=tr("record_history.value.geometry"), show_old=True, show_new=True,
             ))
             continue
         rows.append(ChangeRow(
             field=name,
-            label=line(field_name(name)),
+            label=field_name(name),
             old_text=format_value(old_v, ch.get("oldDisplay"), vtype, name),
             new_text=format_value(new_v, ch.get("newDisplay"), vtype, name),
             show_old=show_old,
@@ -386,6 +398,7 @@ def build_entry(entry: dict, current: Optional[Tuple[str, str]] = None) -> Histo
     record_link = None
     if etype in RECORD_KINDS and eid and (not current or (etype, eid.lower()) != (current[0], current[1].lower())):
         record_link = (etype, eid)
+    system = (entry.get("username") or "") == "System" or entry.get("userRole") == "System"
     return HistoryEntry(
         id=str(entry.get("id") or ""),
         when=to_local(parse_utc(entry.get("timestamp"))),
@@ -397,23 +410,19 @@ def build_entry(entry: dict, current: Optional[Tuple[str, str]] = None) -> Histo
         entity_id=eid,
         identifier=entry.get("entityIdentifier") or "",
         is_related=bool(entry.get("isRelatedRecord")),
-        user_id=str(entry.get("userId") or ""),
         user_name=user_display(entry),
-        user_role=role_name(entry.get("userRole") or ""),
+        user_role="" if system else role_name(entry.get("userRole") or ""),
         cause_text=cause_text(entry),
+        conflict_text=conflict_text(entry),
         correlation_id=str(entry.get("correlationId") or ""),
-        title=build_title(entry),
         changes=build_changes(entry),
         record_link=record_link,
     )
 
 
 def group_cards(entries: List[HistoryEntry]) -> List[HistoryCard]:
-    """Merge entries of one user action (same correlationId) into one card.
-
-    Works on the whole loaded list, newest first, so an action split across
-    two pages still ends up in one card.
-    """
+    """Merge entries of one user action (same correlationId) into one card,
+    keeping the newest-first order."""
     cards: List[HistoryCard] = []
     by_corr: Dict[str, HistoryCard] = {}
     for e in entries:
@@ -439,34 +448,73 @@ def group_by_day(cards: List[HistoryCard]) -> List[Tuple[Optional[date], List[Hi
     return days
 
 
-def card_summary(card: HistoryCard) -> str:
-    """One line under the title: which fields changed."""
+def card_headline(card: HistoryCard) -> str:
+    """The coloured words of a card: 'تعديل رقم الموبايل', 'تعديل 3 حقول', 'إضافة'."""
     main = card.main
-    if card.change_count == 0:
-        return ""
-    if main.action == ACTION_CREATE and len(card.entries) == 1:
-        return tr("record_history.summary.created", count=card.change_count)
-    if main.action == ACTION_DELETE and len(card.entries) == 1:
-        return tr("record_history.summary.deleted")
-    names: List[str] = []
-    for e in card.entries:
-        for c in e.changes:
-            label = field_name(c.field)
-            if label not in names:
-                names.append(label)
-    shown = tr("record_history.list_sep").join(names[:3])
-    if len(names) > 3:
-        shown = tr("record_history.summary.more", fields=shown, count=len(names) - 3)
-    return tr("record_history.summary.changed", count=len(names), fields=shown)
+    if main.action_kind == "update" and main.action == ACTION_UPDATE:
+        names = card.fields()
+        if len(names) == 1:
+            return tr("record_history.headline.one_field", field=names[0])
+        if names:
+            return counted("record_history.headline.fields", len(names))
+    return main.action_label
 
 
-def merge_page(existing: List[dict], page_items: List[dict]) -> List[dict]:
-    """Append a page, dropping entries already loaded (same id)."""
-    seen = {str(e.get("id")) for e in existing}
-    out = list(existing)
-    for item in page_items or []:
-        key = str(item.get("id"))
-        if key not in seen:
-            seen.add(key)
-            out.append(item)
+# ---------------------------------------------------------------- filters
+
+def in_period(card: HistoryCard, period: str, today: Optional[date] = None) -> bool:
+    days = PERIOD_DAYS.get(period)
+    if days is None:
+        return True
+    if card.when is None:
+        return False
+    today = today or date.today()
+    return today - timedelta(days=days) <= card.when.date() <= today
+
+
+def people_counts(cards: List[HistoryCard]) -> List[Tuple[str, int]]:
+    """Who made the changes, most active first."""
+    counts = Counter(c.main.user_name for c in cards if c.main.user_name)
+    return counts.most_common()
+
+
+def field_counts(cards: List[HistoryCard], limit: int = 8) -> List[Tuple[str, int]]:
+    """Fields changed most often by an edit."""
+    counts: Counter = Counter()
+    for card in cards:
+        for name in card.fields():
+            counts[name] += 1
+    return counts.most_common(limit)
+
+
+def related_records(cards: List[HistoryCard]) -> List[Tuple[str, str, str]]:
+    """(identifier, kind, id) of the records named in the cards that have
+    their own history, in order of first appearance."""
+    out: List[Tuple[str, str, str]] = []
+    seen = set()
+    for card in cards:
+        for e in card.entries:
+            if e.record_link and e.identifier:
+                kind, rid = e.record_link
+                if rid.lower() not in seen:
+                    seen.add(rid.lower())
+                    out.append((e.identifier, kind, rid))
     return out
+
+
+# ---------------------------------------------------------------- loading helpers
+
+def is_noop(item: dict) -> bool:
+    """A save that changed nothing (the backend still logs some of them)."""
+    if item.get("actionType") != ACTION_UPDATE or item.get("changes"):
+        return False
+    if "oldValues" not in item and "newValues" not in item:
+        return False
+    return (item.get("oldValues") or "") == (item.get("newValues") or "")
+
+
+def sort_newest_first(items: List[dict]) -> List[dict]:
+    def key(it):
+        dt = parse_utc(it.get("timestamp"))
+        return dt or datetime.min.replace(tzinfo=timezone.utc)
+    return sorted(items, key=key, reverse=True)

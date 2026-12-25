@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import (
     Qt, pyqtSignal, pyqtProperty,
-    QPropertyAnimation, QEasingCurve, QRectF,
+    QPropertyAnimation, QEasingCurve, QRectF, QSize,
 )
 from PyQt5.QtGui import (
     QColor, QPainter, QLinearGradient, QPen, QFont,
@@ -25,7 +25,7 @@ from ui.design_system import Colors, PageDimensions, ScreenScale
 from ui.font_utils import create_font, FontManager
 from ui.style_manager import StyleManager
 from ui.components.icon import Icon
-from ui.components.record_history_panel import make_history_button, open_record_history
+from ui.components.record_history_widgets import make_history_button, retranslate_history_button
 from ui.components.logo import LogoWidget
 from ui.components.toast import Toast
 from ui.components.empty_property_notice import EmptyPropertyNotice, empty_property_text
@@ -218,6 +218,7 @@ class _CaseDetailsHeader(QWidget):
     revert_to_draft_clicked = pyqtSignal()
     view_linked_claims_clicked = pyqtSignal()
     print_clicked = pyqtSignal()
+    history_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -420,6 +421,12 @@ class _CaseDetailsHeader(QWidget):
         self._linked_claims_btn.clicked.connect(self.view_linked_claims_clicked.emit)
         row1.addWidget(self._linked_claims_btn)
 
+        # Change history of the survey and everything under it
+        self._history_btn = make_history_button()
+        self._history_btn.setVisible(False)
+        self._history_btn.clicked.connect(self.history_clicked.emit)
+        row1.addWidget(self._history_btn)
+
         # Print application button (finalized surveys only)
         self._print_btn = QPushButton(tr("print.button"))
         self._print_btn.setFixedSize(ScreenScale.w(150), ScreenScale.h(38))
@@ -481,6 +488,7 @@ class _CaseDetailsHeader(QWidget):
         self._revert_btn.setVisible(can_revert)
         self._linked_claims_btn.setVisible(can_view_linked_claims)
         self._print_btn.setVisible(can_print)
+        self._history_btn.setVisible(bool(ref_number))
 
         # Clear old badges
         while self._badges_layout.count():
@@ -508,6 +516,7 @@ class _CaseDetailsHeader(QWidget):
         self._revert_btn.setText(tr("page.case_details.revert_to_draft"))
         self._linked_claims_btn.setText(tr("page.case_details.view_linked_claims"))
         self._print_btn.setText(tr("print.button"))
+        retranslate_history_button(self._history_btn)
         self._ref_label.setAlignment(
             Qt.AlignRight | Qt.AlignVCenter
             if get_layout_direction() == Qt.RightToLeft
@@ -528,6 +537,7 @@ class CaseDetailsPage(QWidget):
     resume_obstructed_requested = pyqtSignal(str)  # survey_id
     revert_requested = pyqtSignal(str, str)  # survey_id, reason
     view_linked_claims_requested = pyqtSignal(str, str)  # reference_code, survey_id
+    history_requested = pyqtSignal(dict)  # payload of RecordHistoryPage.refresh
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -563,6 +573,7 @@ class CaseDetailsPage(QWidget):
         self._header.revert_to_draft_clicked.connect(self._on_revert_to_draft_clicked)
         self._header.view_linked_claims_clicked.connect(self._on_view_linked_claims_clicked)
         self._header.print_clicked.connect(self._on_print_clicked)
+        self._header.history_clicked.connect(self._on_history_clicked)
         main_layout.addWidget(self._header)
         main_layout.addSpacing(16)
         main_layout.addWidget(self._build_obstruction_banner())
@@ -701,11 +712,8 @@ class CaseDetailsPage(QWidget):
 
     # -- Section header helper --
 
-    def _add_section_header(self, layout, icon_name, title, subtitle, history=None):
+    def _add_section_header(self, layout, icon_name, title, subtitle):
         """Card section header: icon next to (title above subtitle), RTL-aware.
-
-        history: optional (kind, record_id, identifier); adds the "السجل"
-        button that opens the record's change history.
 
         The header is locked to its natural height — without this, in a
         QGridLayout where rows must share height, sparser cards would
@@ -756,12 +764,6 @@ class CaseDetailsPage(QWidget):
         h_layout.addWidget(icon_label, 0, Qt.AlignVCenter)
         h_layout.addLayout(title_box, 1)
         h_layout.addStretch(0)
-        if history and history[1]:
-            kind, record_id, identifier = history
-            h_layout.addWidget(
-                make_history_button(lambda: open_record_history(self, kind, record_id, identifier)),
-                0, Qt.AlignVCenter,
-            )
         layout.addWidget(header)
 
     # -- Field helpers --
@@ -1080,14 +1082,10 @@ class CaseDetailsPage(QWidget):
         self._clear_layout(self._building_content)
         ctx = self._context
 
-        building_obj = ctx.building
         self._add_section_header(
             self._building_content, "building-03",
             tr("page.case_details.section_building"),
-            tr("page.case_details.section_building_sub"),
-            history=("Building",
-                     ctx.get_data("survey_building_uuid") or (building_obj.building_uuid if building_obj else ""),
-                     (building_obj.building_id_formatted or building_obj.building_id) if building_obj else ""),
+            tr("page.case_details.section_building_sub")
         )
 
         if not ctx.building:
@@ -1149,14 +1147,10 @@ class CaseDetailsPage(QWidget):
         self._clear_layout(self._unit_content)
         ctx = self._context
 
-        unit_obj = ctx.unit
         self._add_section_header(
             self._unit_content, "elements",
             tr("page.case_details.section_unit"),
-            tr("page.case_details.section_unit_sub"),
-            history=("PropertyUnit",
-                     ctx.get_data("survey_property_unit_id") or (unit_obj.unit_uuid if unit_obj else ""),
-                     str(getattr(unit_obj, "unit_number", "") or "") if unit_obj else ""),
+            tr("page.case_details.section_unit_sub")
         )
 
         if not ctx.unit:
@@ -1391,14 +1385,8 @@ class CaseDetailsPage(QWidget):
         top.setSpacing(ScreenScale.w(8))
         top.addLayout(name_block, 1)
 
-        person_id = str(person.get("person_id") or "").strip()
-        if person_id:
-            top.addWidget(
-                make_history_button(lambda: open_record_history(self, "Person", person_id, str(full_name))),
-                0, Qt.AlignTop,
-            )
-
         v.addLayout(top)
+        person_id = str(person.get("person_id") or "").strip()
         contact_person_id = str(
             self._context.get_data("contact_person_id") or ""
         ).strip()
@@ -1612,6 +1600,43 @@ class CaseDetailsPage(QWidget):
 
         logger.info(f"View linked claims requested for survey reference: {reference_code}")
         self.view_linked_claims_requested.emit(reference_code, str(survey_id or ""))
+
+    def _on_history_clicked(self):
+        """Change history of this survey: the survey, its persons, claims,
+        property unit and households in one timeline."""
+        ctx = self._context
+        survey_id = str(ctx.get_data("survey_id") or getattr(ctx, "survey_id", "") or "")
+        unit_obj = ctx.unit
+        claim_ids = list(ctx.get_data("survey_claim_ids") or [])
+        for claim in getattr(ctx, "claims", None) or []:
+            cid = (claim or {}).get("claim_id") or (claim or {}).get("id")
+            if cid:
+                claim_ids.append(cid)
+        ids = {
+            "persons": [p.get("person_id") for p in (ctx.persons or []) if p.get("person_id")],
+            "claims": claim_ids,
+            "unit": ctx.get_data("survey_property_unit_id") or (unit_obj.unit_uuid if unit_obj else ""),
+            "households": [h.get("household_id") for h in (ctx.households or []) if h.get("household_id")],
+        }
+        if not survey_id:
+            logger.warning("survey history not opened: no survey id")
+            return
+        ref = ctx.reference_number or ""
+        related = []
+        for p in ctx.persons or []:
+            pid = p.get("person_id")
+            name = (f"{p.get('first_name', '')} {p.get('father_name', '')} {p.get('last_name', '')}".strip()
+                    or p.get("full_name") or p.get("fullName") or p.get("name") or "")
+            if pid and name:
+                related.append((name, "Person", pid))
+        if ids["unit"]:
+            unit_no = str(getattr(unit_obj, "unit_number", None) or getattr(unit_obj, "apartment_number", None) or "") \
+                if unit_obj is not None else ""
+            related.append((unit_no, "PropertyUnit", ids["unit"]))
+        self.history_requested.emit({
+            "scope": "survey", "ids": ids, "kind": "Survey", "identifier": ref,
+            "origin_kind": "Survey", "origin_identifier": ref, "related": related,
+        })
 
     def _on_print_clicked(self):
         from ui.components.print_dialog import open_print_dialog

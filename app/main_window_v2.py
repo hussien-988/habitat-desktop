@@ -122,6 +122,8 @@ class MainWindow(QMainWindow):
         Pages.CLAIM_COMPARISON: {"admin", "data_manager"},
         Pages.IMPORT_WIZARD: {"admin", "data_manager"},
         Pages.IMPORT_PACKAGES: {"admin", "data_manager"},
+        # System audit log: these roles only (backend CanViewAuditLogs)
+        Pages.AUDIT: {"admin", "data_manager"},
         Pages.BUILDINGS: {"admin", "data_manager"},
     }
 
@@ -417,6 +419,27 @@ class MainWindow(QMainWindow):
         self.pages[Pages.IMPORT_PACKAGES] = ImportPackagesPage(self.db, self.i18n, self)
         self.stack.addWidget(self.pages[Pages.IMPORT_PACKAGES])
 
+        # System audit log (tab 5, Administrator / Data Manager)
+        from ui.pages.audit_log_page import AuditLogPage
+        self.pages[Pages.AUDIT] = AuditLogPage(self)
+        self.stack.addWidget(self.pages[Pages.AUDIT])
+
+        # Change history page (from the survey, property unit and claim details
+        # and from the audit log)
+        from ui.pages.record_history_page import RecordHistoryPage
+        self.pages[Pages.RECORD_HISTORY] = RecordHistoryPage(self)
+        self.stack.addWidget(self.pages[Pages.RECORD_HISTORY])
+        self._history_origin = None
+        self.pages[Pages.RECORD_HISTORY].back_requested.connect(self._on_record_history_back)
+        for origin in (Pages.SURVEY_DETAILS, Pages.CASE_ENTITY_DETAILS, Pages.CLAIM_DETAILS):
+            self.pages[origin].history_requested.connect(
+                lambda payload, o=origin: self._open_record_history_page(o, payload)
+            )
+        self.pages[Pages.AUDIT].record_history_requested.connect(
+            lambda payload: self._open_record_history_page(Pages.AUDIT, payload)
+        )
+        self.pages[Pages.AUDIT].package_requested.connect(self._on_view_import_package)
+
         # Claim Edit page
         self.pages[Pages.CLAIM_EDIT] = ClaimEditPage(self.db, self.i18n, self)
         self.stack.addWidget(self.pages[Pages.CLAIM_EDIT])
@@ -437,6 +460,7 @@ class MainWindow(QMainWindow):
             1: Pages.CASE_MANAGEMENT,
             2: Pages.IMPORT_PACKAGES,
             3: Pages.FIELD_ASSIGNMENT,
+            4: Pages.AUDIT,            # سجلات المراجعة (Administrator / Data Manager)
         }
 
     def _setup_layout(self):
@@ -741,6 +765,11 @@ class MainWindow(QMainWindow):
                 page = self.pages.get(page_id)
                 if page and hasattr(page, 'configure_for_role'):
                     page.configure_for_role(user.role)
+
+            for page_id in (Pages.RECORD_HISTORY, Pages.AUDIT):
+                page = self.pages.get(page_id)
+                if page and hasattr(page, 'reset'):
+                    page.reset()        # nothing of the last user stays
         except Exception as e:
             logger.error(f"Error during login UI setup: {e}", exc_info=True)
         finally:
@@ -2429,6 +2458,20 @@ class MainWindow(QMainWindow):
             self.navigate_to(Pages.SURVEYS)
             return
         self._fetch_survey_for_case(survey_id)
+
+    def _open_record_history_page(self, origin: str, payload: dict):
+        """Change history as a page; Back returns to `origin` where the user left it."""
+        self._history_origin = origin
+        self.navigate_to(Pages.RECORD_HISTORY, payload)
+
+    def _on_record_history_back(self):
+        """Back to the details screen as the user left it: no refresh, so
+        its content and scroll position stay."""
+        page = self.pages.get(self._history_origin) if self._history_origin else None
+        if page is None:
+            self.navigate_to(Pages.SURVEYS)
+            return
+        self._fade_to_widget(page)
 
     def _on_case_details_back(self):
         """Navigate back from CaseDetailsPage (survey details).
