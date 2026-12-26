@@ -308,6 +308,7 @@ class RecordHistoryPage(QWidget):
                                  f" border-radius: 10px; padding: 0 {ScreenScale.w(22)}px; }}"
                                  "QPushButton:hover { background: #EAF3FD; }")
         self._more.clicked.connect(self._show_more)
+        self._more.setFocusPolicy(Qt.NoFocus)     # hidden after the last page: no focus jump down the page
         v.addWidget(self._more, 0, Qt.AlignHCenter)
         self._more.hide()
         v.addStretch(1)
@@ -358,6 +359,7 @@ class RecordHistoryPage(QWidget):
         self._clear.setFont(create_font(size=BODY, weight=FontManager.WEIGHT_SEMIBOLD))
         self._clear.setStyleSheet(f"QPushButton {{ color: {LINK}; background: transparent; border: none; text-decoration: underline; }}")
         self._clear.clicked.connect(self._clear_filters)
+        self._clear.setFocusPolicy(Qt.NoFocus)    # hidden once cleared: no focus jump down the page
         self._side_lay.addWidget(self._clear, 0, Qt.AlignLeft if is_rtl() else Qt.AlignRight)
         self._clear.hide()
         self._side_lay.addStretch(1)

@@ -439,6 +439,9 @@ class FilterBar(QFrame):
         bh.setSpacing(ScreenScale.w(8))
         bh.addWidget(_button(tr("audit_log.filter.apply"), True, self._apply))
         self._reset = _button(tr("audit_log.filter.reset"), False, self._reset_clicked)
+        # It turns off once the filters are cleared; holding the focus, Qt would pass it
+        # to the next button down the page and scroll there.
+        self._reset.setFocusPolicy(Qt.NoFocus)
         bh.addWidget(self._reset)
         buttons.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         flow.addWidget(buttons)
