@@ -64,6 +64,8 @@ _SURVEY_STATUS = {"Draft": 1, "Finalized": 3, "Obstructed": 4, "Cancelled": 8, "
 _GUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$")
 _GEOMETRY = ("BuildingGeometry", "BuildingGeometryWkt")
+_NAMED_VALUES = ("outcome", "surveytype", "transferstatus")   # audit_log.value.<field>.<value>
+_PERCENT_FIELDS = ("successrate",)
 EMPTY = "—"
 
 
@@ -113,13 +115,23 @@ def action_color(code) -> str:
     return _ACTION_COLORS.get(code, DEFAULT_COLOR)
 
 
+def _system(text: str) -> str:
+    """The backend writes "System" as the user and role of its own events."""
+    return tr("audit_log.user.system") if text == "System" else text
+
+
 def user_text(log: dict) -> str:
-    return log.get("userFullName") or log.get("username") or ""
+    return _system(log.get("userFullName") or log.get("username") or "")
 
 
 def role_text(log: dict) -> str:
     role = log.get("userRole") or ""
-    return _tr_or(f"record_history.role.{role}", role) if role else ""
+    if not role:
+        return ""
+    if role == "System":
+        # "النظام · النظام" says it twice: the user already reads System.
+        return "" if user_text(log) == _system(role) else _system(role)
+    return _tr_or(f"record_history.role.{role}", role)
 
 
 def summary(log: dict) -> str:
@@ -210,6 +222,14 @@ def _survey_status(entity_type: str, field: str, value) -> str:
     return _tr_or(f"audit_log.survey_status.{code}", "") if isinstance(code, int) else ""
 
 
+def _named_value(field: str, value) -> str:
+    """Words the backend writes in English or as an enum code."""
+    key = (field or "").lower()
+    if key not in _NAMED_VALUES or isinstance(value, (bool, dict, list)):
+        return ""
+    return _tr_or(f"audit_log.value.{key}.{value}", "")
+
+
 def format_value(value, value_type: str, field: str) -> str:
     if value is None or value == "":
         return EMPTY
@@ -217,11 +237,20 @@ def format_value(value, value_type: str, field: str) -> str:
         return tr("audit_log.value.location_set")
     if value_type == "boolean":
         return tr("audit_log.value.yes") if value else tr("audit_log.value.no")
+    named = _named_value(field, value)
+    if named:
+        return named
+    if (field or "").lower() in _PERCENT_FIELDS and isinstance(value, (int, float)) and not isinstance(value, bool):
+        return ltr(f"{value:g}%")
     if value_type == "date":
         text = str(value)
         if _ISO_DATE.match(text):
             dt = parse_utc(text)
             if dt:
+                # A calendar date (birth, issue...) is kept as UTC midnight:
+                # its day only, never shifted to a local hour.
+                if dt.hour == 0 and dt.minute == 0 and dt.second == 0 and dt.microsecond == 0:
+                    return ltr(dt.strftime("%d/%m/%Y"))
                 return ltr(to_local(dt).strftime("%d/%m/%Y %H:%M"))
         return text
     if value_type in ("object", "array"):

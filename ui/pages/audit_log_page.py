@@ -17,13 +17,14 @@ full log of a building, unit, person or claim opens the change history
 page; of any other entity, its log list on this page.
 """
 
+from datetime import date, datetime, timedelta
 from typing import Callable, Dict, List, Optional
 
-from PyQt5.QtCore import QDate, QPoint, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QCursor, QIcon, QPainter, QKeySequence
+from PyQt5.QtCore import QDate, QLocale, QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QCursor, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
     QCalendarWidget, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
-    QShortcut, QSizePolicy, QVBoxLayout, QWidget,
+    QShortcut, QSizePolicy, QSpinBox, QToolButton, QVBoxLayout, QWidget,
 )
 
 from controllers.audit_log_controller import AuditLogController
@@ -35,7 +36,7 @@ from services.audit_log_format import (
     day_start_utc, display_identifier, entity_label, local_text, package_status_label,
     package_status_name, role_text, summary, user_text,
 )
-from services.record_history_format import RECORD_KINDS, line, ltr
+from services.record_history_format import RECORD_KINDS, line, ltr, parse_utc, to_local
 from services.translation_manager import get_layout_direction, is_rtl, tr
 from ui.components.icon import Icon
 from ui.components.record_history_widgets import (
@@ -140,17 +141,125 @@ def _scroll_area() -> QScrollArea:
     return area
 
 
+def _arrow_icon(points_right: bool, double: bool = False, color: str = TEXT) -> QIcon:
+    """A drawn arrow: a text arrow (‹ › « ») is flipped again by Qt in Arabic."""
+    icon = QIcon()
+    side = ScreenScale.h(16)
+    for mode, ink in ((QIcon.Normal, color), (QIcon.Active, color), (QIcon.Disabled, "#CBD5E1")):
+        pix = QPixmap(side * 2, side * 2)
+        pix.setDevicePixelRatio(2)
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor(ink), 1.8)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        h, d = side / 2.0, side / 5.0
+        offsets = (-d * 0.9, d * 0.9) if double else (0.0,)
+        for off in offsets:
+            cx = h + off
+            tip, back = (cx + d / 2, cx - d / 2) if points_right else (cx - d / 2, cx + d / 2)
+            p.drawPolyline(QPolygonF([QPointF(back, h - d), QPointF(tip, h), QPointF(back, h + d)]))
+        p.end()
+        icon.addPixmap(pix, mode)
+    return icon
+
+
 # ---------------------------------------------------------------- inputs
+
+def _calendar_sheet() -> str:
+    """Every part of the calendar painted here: the page's transparent
+    backgrounds would otherwise reach it and its grid turns black."""
+    return f"""
+        QCalendarWidget QWidget {{ background: #FFFFFF; color: {TEXT}; }}
+        QCalendarWidget QWidget#qt_calendar_navigationbar {{
+            background: #F5F9FF; border: none; border-bottom: 1px solid #E2EAF4;
+        }}
+        QCalendarWidget QToolButton {{
+            background: transparent; color: {TITLE}; border: none; border-radius: 8px;
+            padding: 4px 10px; font-weight: 600;
+        }}
+        QCalendarWidget QToolButton:hover {{ background: #EAF3FD; color: {LINK}; }}
+        QCalendarWidget QToolButton::menu-indicator {{ image: none; width: 0; }}
+        QCalendarWidget QToolButton#qt_calendar_prevmonth,
+        QCalendarWidget QToolButton#qt_calendar_nextmonth {{
+            color: {LINK}; font-size: 18px; font-weight: 700; padding: 0 10px;
+        }}
+        QCalendarWidget QMenu {{ background: #FFFFFF; color: {TEXT}; border: 1px solid #C9DAEE; }}
+        QCalendarWidget QMenu::item:selected {{ background: #EAF3FD; color: {TEXT}; }}
+        QCalendarWidget QSpinBox {{
+            background: #FFFFFF; color: {TEXT}; border: 1px solid #CFDCEB; border-radius: 6px;
+            padding: 2px 4px; selection-background-color: #EAF3FD; selection-color: {TEXT};
+        }}
+        QCalendarWidget QAbstractItemView {{
+            background: #FFFFFF; color: {TEXT}; outline: none; border: none;
+            selection-background-color: #3890DF; selection-color: #FFFFFF;
+        }}
+        QCalendarWidget QAbstractItemView:disabled {{ color: #CBD5E1; }}
+    """
+
+
+class _Calendar(QCalendarWidget):
+    """Syrian month and day names, with the page's Latin digits: Qt's Arabic
+    locale writes the days and the year in Arabic-Indic digits."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._year_btn = self.findChild(QToolButton, "qt_calendar_yearbutton")
+        year_edit = self.findChild(QSpinBox, "qt_calendar_yearedit")
+        if year_edit is not None:
+            latin = QLocale(QLocale.C)
+            latin.setNumberOptions(QLocale.OmitGroupSeparator)
+            year_edit.setLocale(latin)
+        self.currentPageChanged.connect(lambda *_: QTimer.singleShot(0, self._latin_year))
+
+    def _latin_year(self):
+        if self._year_btn is not None:
+            self._year_btn.setText(str(self.yearShown()))
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._latin_year()
+
+    def paintCell(self, painter, rect, d):
+        painter.save()
+        inside = d.month() == self.monthShown() and d.year() == self.yearShown()
+        allowed = self.minimumDate() <= d <= self.maximumDate()
+        selected = d == self.selectedDate()
+        if selected:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#3890DF"))
+            painter.drawRoundedRect(rect.adjusted(3, 2, -3, -2), 6, 6)
+            color = "#FFFFFF"
+        elif not allowed or not inside:
+            color = "#CBD5E1"
+        elif d.dayOfWeek() in (Qt.Friday, Qt.Saturday):
+            color = "#B42318"
+        else:
+            color = TEXT
+        font = self.font()
+        font.setBold(selected or d == QDate.currentDate())
+        painter.setFont(font)
+        painter.setPen(QColor(color))
+        painter.drawText(rect, Qt.AlignCenter, str(d.day()))
+        painter.restore()
+
 
 class DateField(QFrame):
     """A date that may stay empty; the calendar opens in a bordered popup."""
 
+    changed = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._date: Optional[QDate] = None
+        self._minimum: Optional[QDate] = None
+        self._error = False
         self.setObjectName("date_field")
         self.setFixedHeight(ScreenScale.h(40))
-        self.setStyleSheet(f"QFrame#date_field {{ background: #FFFFFF; border: 1px solid #CFDCEB; border-radius: 10px; }}")
+        self._paint_border()
         h = QHBoxLayout(self)
         h.setContentsMargins(ScreenScale.w(10), 0, ScreenScale.w(6), 0)
         h.setSpacing(ScreenScale.w(4))
@@ -177,10 +286,26 @@ class DateField(QFrame):
 
     def set_date(self, value: Optional[QDate]):
         self._date = value if value is not None and value.isValid() else None
-        self._text.setText(ltr(self._date.toString("dd/MM/yyyy")) if self._date else "dd/mm/yyyy")
+        d = self._date
+        # Formatted by hand: QDate.toString follows the default locale's digits.
+        self._text.setText(ltr(f"{d.day():02d}/{d.month():02d}/{d.year()}") if d else "dd/mm/yyyy")
         self._text.setStyleSheet(f"QPushButton {{ color: {TEXT if self._date else '#94A3B8'}; background: transparent;"
                                  f" border: none; text-align: {'right' if is_rtl() else 'left'}; }}")
         self._x.setVisible(self._date is not None)
+        self.changed.emit()
+
+    def set_minimum(self, value: Optional[QDate]):
+        """The calendar offers no day before this one (the end date after the start)."""
+        self._minimum = value
+
+    def set_error(self, on: bool):
+        if on != self._error:
+            self._error = on
+            self._paint_border()
+
+    def _paint_border(self):
+        color = "#D92D20" if self._error else "#CFDCEB"
+        self.setStyleSheet(f"QFrame#date_field {{ background: #FFFFFF; border: 1px solid {color}; border-radius: 10px; }}")
 
     def _open(self):
         popup = QFrame(self, Qt.Popup)
@@ -188,12 +313,47 @@ class DateField(QFrame):
         popup.setStyleSheet("QFrame#date_popup { background: #FFFFFF; border: 1px solid #C9DAEE; border-radius: 0px; }")
         v = QVBoxLayout(popup)
         v.setContentsMargins(4, 4, 4, 4)
-        cal = QCalendarWidget()
+        cal = _Calendar()
+        cal.setStyleSheet(_calendar_sheet())
         cal.setGridVisible(False)
         cal.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
         cal.setLayoutDirection(get_layout_direction())
-        cal.setSelectedDate(self._date or QDate.currentDate())
+        if is_rtl():
+            # Arabic day and month names, with Latin digits as in the rest of the page.
+            arabic = QLocale(QLocale.Arabic, QLocale.Syria)
+            arabic.setNumberOptions(QLocale.OmitGroupSeparator)
+            cal.setLocale(arabic)
+            cal.setFirstDayOfWeek(Qt.Saturday)
+        else:
+            cal.setLocale(QLocale(QLocale.English, QLocale.UnitedKingdom))
+        cal.setMinimumSize(ScreenScale.w(300), ScreenScale.h(250))
+        weekday = cal.weekdayTextFormat(Qt.Monday)
+        weekday.setForeground(QColor(TEXT))
+        weekend = cal.weekdayTextFormat(Qt.Monday)
+        weekend.setForeground(QColor("#B42318"))
+        for day in (Qt.Monday, Qt.Tuesday, Qt.Wednesday, Qt.Thursday, Qt.Sunday):
+            cal.setWeekdayTextFormat(day, weekday)
+        for day in (Qt.Friday, Qt.Saturday):
+            cal.setWeekdayTextFormat(day, weekend)
+        header = cal.headerTextFormat()
+        header.setForeground(QColor(MUTED))
+        header.setBackground(QColor("#FFFFFF"))
+        cal.setHeaderTextFormat(header)
+        prev_btn = cal.findChild(QToolButton, "qt_calendar_prevmonth")
+        next_btn = cal.findChild(QToolButton, "qt_calendar_nextmonth")
+        if prev_btn is not None and next_btn is not None:
+            # Drawn arrows in the page's blue, pointing the way the month moves on screen.
+            for btn, right in ((prev_btn, is_rtl()), (next_btn, not is_rtl())):
+                btn.setText("")
+                btn.setIcon(_arrow_icon(right, color=LINK))
+                btn.setIconSize(QSize(ScreenScale.h(16), ScreenScale.h(16)))
+        if self._minimum is not None:
+            cal.setMinimumDate(self._minimum)
         cal.setMaximumDate(QDate.currentDate().addYears(1))
+        start = self._date or QDate.currentDate()
+        if self._minimum is not None and start < self._minimum:
+            start = self._minimum
+        cal.setSelectedDate(start)
 
         def chosen(d):
             self.set_date(d)
@@ -244,8 +404,16 @@ class FilterBar(QFrame):
         self.setObjectName("audit_filters")
         self.setStyleSheet(f"QFrame#audit_filters {{ background: #FFFFFF; border: 1px solid {BORDER}; border-radius: 14px; }}")
         self._on_apply = on_apply
-        flow = FlowLayout(self, ScreenScale.w(12), ScreenScale.h(10))
-        flow.setContentsMargins(ScreenScale.w(16), ScreenScale.h(12), ScreenScale.w(16), ScreenScale.h(12))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(ScreenScale.w(16), ScreenScale.h(12), ScreenScale.w(16), ScreenScale.h(12))
+        outer.setSpacing(ScreenScale.h(8))
+        fields = QWidget()
+        flow = FlowLayout(fields, ScreenScale.w(12), ScreenScale.h(10))
+        flow.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(fields)
+        self._date_error = label(tr("audit_log.filter.date_order"), SMALL, FontManager.WEIGHT_SEMIBOLD, "#B42318")
+        self._date_error.hide()
+        outer.addWidget(self._date_error)
         self.from_date = DateField()
         self.to_date = DateField()
         flow.addWidget(Field(tr("audit_log.filter.from"), self.from_date, ScreenScale.w(170)))
@@ -275,7 +443,7 @@ class FilterBar(QFrame):
         buttons.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         flow.addWidget(buttons)
         for w in (self.from_date, self.to_date):
-            w._x.clicked.connect(self._sync_reset)
+            w.changed.connect(self._dates_changed)
         for combo in (self.entity, self.action, self.result):
             if combo is not None:
                 combo.currentIndexChanged.connect(self._sync_reset)
@@ -301,8 +469,29 @@ class FilterBar(QFrame):
     def _sync_reset(self, *_):
         self._reset.setEnabled(bool(self.value()))
 
+    def _dates_wrong(self) -> bool:
+        start, end = self.from_date.date(), self.to_date.date()
+        return start is not None and end is not None and end < start
+
+    def _dates_changed(self):
+        # The end date's calendar starts at the start date; a fixed order clears the warning.
+        self.to_date.set_minimum(self.from_date.date())
+        if not self._dates_wrong():
+            self._show_date_error(False)
+        self._sync_reset()
+
+    def _show_date_error(self, on: bool):
+        self._date_error.setVisible(on)
+        self.from_date.set_error(on)
+        self.to_date.set_error(on)
+
     def _apply(self):
         self._sync_reset()
+        if self._dates_wrong():
+            # Said here, not sent: the server would answer with a load error.
+            self._show_date_error(True)
+            return
+        self._show_date_error(False)
         self._on_apply(self.value())
 
     def _reset_clicked(self):
@@ -324,83 +513,404 @@ class FilterBar(QFrame):
 
 # ---------------------------------------------------------------- one log line
 
-class _MetaCell(QFrame):
-    """A caption and a value of the details; a fixed width in the flow."""
+# A sign per action inside its coloured square.
+_ICONS = {
+    1: "+", 2: "✎", 3: "✕", 10: "↻", 12: "✓", 13: "✕", 20: "⇩", 21: "⇧", 22: "⇄", 23: "✓",
+    24: "↻", 40: "↪", 41: "↩", 42: "!", 43: "✱", 44: "+", 45: "−", 46: "⊘", 47: "✱", 48: "✱",
+    50: "⚙", 52: "+", 53: "−", 54: "★", 81: "↺", 96: "✓", 97: "⇧", 99: "−",
+}
+_STRETCH = (11, 14, 11)     # columns: action, record, user (then time and the arrow)
+_STACK_BELOW = 820          # list width (design px) under which the columns stack
+_CHEV = 32
+_ROW_LINE = "#EEF3F9"
 
-    def __init__(self, width: int, parent=None):
+
+def _pad() -> int:
+    return ScreenScale.w(20)
+
+
+def _time_width(full: bool) -> int:
+    return ScreenScale.w(150 if full else 64)
+
+
+def _end_align() -> Qt.Alignment:
+    """The far end of the line: left in Arabic, right in English."""
+    return (Qt.AlignLeft if is_rtl() else Qt.AlignRight) | Qt.AlignAbsolute | Qt.AlignVCenter
+
+
+def _set_columns(grid: QGridLayout, stacked: bool, time_w: int):
+    """The same column widths for the column titles and every line."""
+    for col in range(5):
+        grid.setColumnStretch(col, 0)
+        grid.setColumnMinimumWidth(col, 0)
+    if stacked:
+        grid.setColumnStretch(0, 1)
+        return
+    for col, share in enumerate(_STRETCH):
+        grid.setColumnStretch(col, share)
+    grid.setColumnMinimumWidth(3, time_w)
+    grid.setColumnMinimumWidth(4, ScreenScale.h(_CHEV))
+
+
+def _take_all(grid: QGridLayout):
+    while grid.count():
+        grid.takeAt(0)
+
+
+def _icon(code) -> QLabel:
+    color = QColor(action_color(code))
+    lbl = QLabel(_ICONS.get(code, "•"))
+    size = ScreenScale.h(30)
+    lbl.setFixedSize(size, size)
+    lbl.setAlignment(Qt.AlignCenter)
+    lbl.setFont(create_font(size=BODY, weight=FontManager.WEIGHT_BOLD))
+    lbl.setStyleSheet(f"QLabel {{ color: {color.name()}; border: none; border-radius: {ScreenScale.h(9)}px;"
+                      f" background: rgba({color.red()}, {color.green()}, {color.blue()}, 30); }}")
+    return lbl
+
+
+class _Chevron(QWidget):
+    """The round arrow at the end of a line: down when closed, up and blue when open."""
+
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self._w = width
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        size = ScreenScale.h(_CHEV)
+        self.setFixedSize(size, size)
+        self.opened = False
+        self.hover = False
 
-    def sizeHint(self):
-        return QSize(self._w, super().sizeHint().height())
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect().adjusted(1, 1, -1, -1)
+        if self.opened:
+            fill, edge, ink = QColor("#3890DF"), QColor("#3890DF"), QColor("#FFFFFF")
+        elif self.hover:
+            fill, edge, ink = QColor("#EAF3FD"), QColor("#C9DAEE"), QColor(LINK)
+        else:
+            fill, edge, ink = QColor("#FFFFFF"), QColor("#E2EAF4"), QColor(LINK)
+        p.setPen(QPen(edge, 1))
+        p.setBrush(fill)
+        p.drawEllipse(r)
+        pen = QPen(ink, max(1.6, self.width() / 13.0))
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        cx, cy, d = self.width() / 2.0, self.height() / 2.0, self.width() / 7.0
+        tip = cy + d / 2 if not self.opened else cy - d / 2
+        side = cy - d / 2 if not self.opened else cy + d / 2
+        p.drawPolyline(QPolygonF([QPointF(cx - d, side), QPointF(cx, tip), QPointF(cx + d, side)]))
 
 
-class LogCard(QFrame):
-    """A log line; opens in place on the content of the dashboard's dialog."""
+class _TwoLine(QWidget):
+    """A name over a smaller line; one line («type · id») when the columns stack."""
 
-    def __init__(self, log: dict, page: "AuditLogPage", parent=None):
+    def __init__(self, top: QLabel, bottom: Optional[QLabel], inline_html: str, parent=None):
+        super().__init__(parent)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(ScreenScale.h(2))
+        self._top, self._bottom = top, bottom
+        v.addWidget(top)
+        if bottom is not None:
+            v.addWidget(bottom)
+        self._inline = rich(inline_html, BODY)
+        self._inline.hide()
+        v.addWidget(self._inline)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def set_inline(self, on: bool, indent: int):
+        self.layout().setContentsMargins(indent if on else 0, 0, 0, 0)
+        self._top.setVisible(not on)
+        if self._bottom is not None:
+            self._bottom.setVisible(not on)
+        self._inline.setVisible(on)
+
+
+class _ColumnTitles(QWidget):
+    """الإجراء | السجل | المستخدم | الوقت, over the lines."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(_pad(), ScreenScale.h(10), _pad(), ScreenScale.h(10))
+        grid.setHorizontalSpacing(ScreenScale.w(16))
+        for col, key in enumerate(("action", "record", "user", "time")):
+            lbl = label(tr(f"audit_log.col.{key}"), SMALL, FontManager.WEIGHT_BOLD, MUTED, wrap=False)
+            lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            if key == "time":
+                lbl.setAlignment(_end_align())
+            grid.addWidget(lbl, 0, col)
+        spacer = QWidget()
+        spacer.setFixedWidth(ScreenScale.h(_CHEV))
+        grid.addWidget(spacer, 0, 4)
+        _set_columns(grid, False, _time_width(False))
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        radius = ScreenScale.h(15)
+        path = QPainterPath()
+        r = QRectF(self.rect())
+        path.moveTo(r.left(), r.bottom())
+        path.lineTo(r.left(), r.top() + radius)
+        path.quadTo(r.left(), r.top(), r.left() + radius, r.top())
+        path.lineTo(r.right() - radius, r.top())
+        path.quadTo(r.right(), r.top(), r.right(), r.top() + radius)
+        path.lineTo(r.right(), r.bottom())
+        path.closeSubpath()
+        p.fillPath(path, QColor("#F7FAFE"))
+        p.fillRect(0, self.height() - 1, self.width(), 1, QColor("#E2EAF4"))
+
+
+class _DayTitle(QWidget):
+    """«اليوم · 26/12/2026 · 7 عمليات» over the lines of one day."""
+
+    def __init__(self, title: str, sub: str, first: bool, parent=None):
+        super().__init__(parent)
+        self._first = first
+        h = QHBoxLayout(self)
+        h.setContentsMargins(_pad(), ScreenScale.h(14), _pad(), ScreenScale.h(8))
+        h.setSpacing(ScreenScale.w(10))
+        h.addWidget(label(title, HEAD, FontManager.WEIGHT_BOLD, TITLE, wrap=False))
+        h.addWidget(label(sub, SMALL, color=MUTED, wrap=False), 0, Qt.AlignBottom)
+        h.addStretch(1)
+
+    def paintEvent(self, _ev):
+        if not self._first:
+            QPainter(self).fillRect(0, 0, self.width(), 1, QColor("#E2EAF4"))
+
+
+def _count_text(n: int) -> str:
+    if n == 1:
+        return tr("audit_log.day.count_one")
+    if n == 2:
+        return tr("audit_log.day.count_two")
+    return tr("audit_log.day.count_few" if 3 <= n <= 10 else "audit_log.day.count_many", count=n)
+
+
+def _day_title(day: date) -> str:
+    today = datetime.now().date()
+    if day == today:
+        return tr("audit_log.day.today")
+    if day == today - timedelta(days=1):
+        return tr("audit_log.day.yesterday")
+    return tr(f"audit_log.weekday.{day.weekday()}")
+
+
+def _local_day(log: dict) -> Optional[date]:
+    dt = to_local(parse_utc(log.get("timestamp")))
+    return dt.date() if dt else None
+
+
+class LogList(QFrame):
+    """The lines of the log under column titles, grouped by day; the columns
+    stack on a narrow window."""
+
+    def __init__(self, page: "AuditLogPage", grouped: bool = True, parent=None):
+        super().__init__(parent)
+        self._page = page
+        self._grouped = grouped
+        self._rows: List["LogCard"] = []
+        self._stacked: Optional[bool] = None
+        self.setObjectName("log_list")
+        if grouped:
+            self.setStyleSheet(f"QFrame#log_list {{ background: #FFFFFF; border: 1px solid #E2EAF4;"
+                               f" border-radius: 16px; }}")
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(1, 1, 1, ScreenScale.h(8) if grouped else 0)
+        self._lay.setSpacing(0)
+        self._titles = _ColumnTitles() if grouped else None
+        if self._titles is not None:
+            self._lay.addWidget(self._titles)
+
+    def is_empty(self) -> bool:
+        return not self._rows
+
+    def clear(self):
+        while self._lay.count() > (1 if self._titles is not None else 0):
+            item = self._lay.takeAt(self._lay.count() - 1)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        self._rows = []
+
+    def set_logs(self, logs: List[dict]):
+        self.clear()
+        groups: List[list] = []
+        for log in logs:
+            day = _local_day(log) if self._grouped else None
+            if not groups or groups[-1][0] != day:
+                groups.append([day, []])
+            groups[-1][1].append(log)
+        first = True
+        for day, items in groups:
+            if self._grouped and day is not None:
+                sub = ltr(day.strftime("%d/%m/%Y")) + " · " + _count_text(len(items))
+                self._lay.addWidget(_DayTitle(_day_title(day), line(sub), first, self))
+            for log in items:
+                row = LogCard(log, self._page, full_time=not self._grouped, line_on_top=self._grouped or not first,
+                              pad=_pad() if self._grouped else ScreenScale.w(6), parent=self)
+                self._rows.append(row)
+                self._lay.addWidget(row)
+                first = False
+        self._stacked = None
+        self._fit()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._fit()
+
+    def _fit(self):
+        width = self.width()
+        if width <= 1:
+            return
+        stacked = width < ScreenScale.w(_STACK_BELOW)
+        if stacked == self._stacked:
+            return
+        self._stacked = stacked
+        if self._titles is not None:
+            self._titles.setVisible(not stacked)
+        for row in self._rows:
+            row.set_stacked(stacked)
+        refit_scroll(self._page._scroll)
+
+
+class LogCard(QWidget):
+    """A log line (action | record | user | time | arrow); opens in place on
+    the content of the dashboard's dialog."""
+
+    def __init__(self, log: dict, page: "AuditLogPage", full_time: bool = False, line_on_top: bool = True,
+                 pad: Optional[int] = None, parent=None):
         super().__init__(parent)
         self.log = log
         self._page = page
         self._opened = False
+        self._hover = False
+        self._line = line_on_top
+        self._stacked: Optional[bool] = None
         self._details: Optional[QWidget] = None
-        failed = log.get("actionResult") == "Failed"
-        self.setObjectName("log_card")
-        border = "#F5C2C0" if failed else BORDER
-        self.setStyleSheet(f"QFrame#log_card {{ background: #FFFFFF; border: 1px solid {border}; border-radius: 14px; }}")
+        self._failed = log.get("actionResult") == "Failed"
+        self._time_w = _time_width(full_time)
+        self._pad = _pad() if pad is None else pad
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
         v = QVBoxLayout(self)
-        v.setContentsMargins(ScreenScale.w(16), ScreenScale.h(12), ScreenScale.w(16), ScreenScale.h(12))
-        v.setSpacing(ScreenScale.h(4))
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
 
         self._head = QWidget()
         self._head.setCursor(QCursor(Qt.PointingHandCursor))
-        head = QHBoxLayout(self._head)
-        head.setContentsMargins(0, 0, 0, 0)
-        head.setSpacing(ScreenScale.w(12))
-        dot = QLabel()
-        size = ScreenScale.h(12)
-        dot.setFixedSize(size, size)
-        dot.setStyleSheet(f"background: {action_color(log.get('actionType'))}; border: none; border-radius: {size // 2}px;")
-        head.addWidget(dot, 0, Qt.AlignTop)
-        texts = QVBoxLayout()
-        texts.setSpacing(ScreenScale.h(3))
-        first = FlowLayout(None, ScreenScale.w(8), ScreenScale.h(4))
-        first_box = QWidget()
-        first_box.setLayout(first)
-        first.addWidget(label(action_label(log) or "—", HEAD, FontManager.WEIGHT_BOLD, TITLE, wrap=False))
-        etype = log.get("entityType") or ""
-        if etype:
-            pill = entity_label(etype)
-            ident = display_identifier(log.get("entityIdentifier"))
-            if ident:
-                pill += " · " + ltr(ident)
-            first.addWidget(_badge(line(pill), "blue"))
-        if failed:
-            first.addWidget(_badge(tr("audit_log.badge.failed"), "red"))
-        if log.get("isSecuritySensitive"):
-            first.addWidget(_badge(tr("audit_log.badge.sensitive"), "orange"))
-        texts.addWidget(first_box)
-        who = user_text(log)
-        role = role_text(log)
-        meta = " · ".join(p for p in (who, role) if p)
-        if meta:
-            texts.addWidget(label(line(meta), SMALL, color=MUTED))
-        head.addLayout(texts, 1)
-        when = label(local_text(log.get("timestamp")), SMALL, color=MUTED, wrap=False)
-        head.addWidget(when, 0, Qt.AlignTop)
-        self._chev = label(self._arrow(False), BODY, FontManager.WEIGHT_BOLD, "#94A3B8", wrap=False)
-        head.addWidget(self._chev, 0, Qt.AlignTop)
+        self._grid = QGridLayout(self._head)
+        self._grid.setContentsMargins(self._pad, ScreenScale.h(12), self._pad, ScreenScale.h(12))
+        self._grid.setHorizontalSpacing(ScreenScale.w(16))
+        self._grid.setVerticalSpacing(ScreenScale.h(6))
+
+        # the action: its sign, name and tags
+        self._act = QWidget()
+        ah = QHBoxLayout(self._act)
+        ah.setContentsMargins(0, 0, 0, 0)
+        ah.setSpacing(ScreenScale.w(10))
+        ah.addWidget(_icon(log.get("actionType")), 0, Qt.AlignVCenter)
+        names = QVBoxLayout()
+        names.setSpacing(ScreenScale.h(3))
+        names.addWidget(label(action_label(log) or "—", HEAD, FontManager.WEIGHT_BOLD, TITLE))
+        tags = [b for b, on in ((_badge(tr("audit_log.badge.failed"), "red"), self._failed),
+                                (_badge(tr("audit_log.badge.sensitive"), "orange"), log.get("isSecuritySensitive")))
+                if on]
+        if tags:
+            row = QHBoxLayout()
+            row.setSpacing(ScreenScale.w(6))
+            for t in tags:
+                row.addWidget(t)
+            row.addStretch(1)
+            names.addLayout(row)
+        ah.addLayout(names, 1)
+        self._act.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+        # the record: its type over its number
+        etype = entity_label(log.get("entityType") or "")
+        ident = display_identifier(log.get("entityIdentifier"))
+        top = label(etype or "—", SMALL, color=MUTED, wrap=False)
+        bottom = label(ltr(ident), BODY, FontManager.WEIGHT_BOLD, LINK, wrap=False) if ident else None
+        parts = [f'<span style="color:{MUTED};">{esc(etype or "—")}</span>']
+        if ident:
+            parts.append(f'<b style="color:{LINK};">{ltr(esc(ident))}</b>')
+        self._rec = _TwoLine(top, bottom, line(" · ".join(parts)))
+
+        # the user: name over role
+        who, role = user_text(log), role_text(log)
+        top = label(who or "—", BODY, FontManager.WEIGHT_SEMIBOLD, TEXT, wrap=False)
+        bottom = label(role, SMALL, color=MUTED, wrap=False) if role else None
+        parts = [f'<span style="color:{TEXT}; font-weight:600;">{esc(who or "—")}</span>']
+        if role:
+            parts.append(f'<span style="color:{MUTED};">{esc(role)}</span>')
+        self._who = _TwoLine(top, bottom, line(" · ".join(parts)))
+
+        # the time (the day is in the day title) and the arrow
+        stamp = local_text(log.get("timestamp"))
+        if not full_time and stamp:
+            stamp = ltr(stamp.strip("\u202a\u202c").split(" ")[-1])
+        self._when = label(stamp, BODY, FontManager.WEIGHT_SEMIBOLD, TEXT, wrap=False)
+        self._when.setAlignment(_end_align())
+        self._when.setFixedWidth(self._time_w)
+        self._chev = _Chevron()
+
         v.addWidget(self._head)
         self._body = QVBoxLayout()
         self._body.setContentsMargins(0, 0, 0, 0)
         v.addLayout(self._body)
         self._head.mouseReleaseEvent = self._clicked
+        self.set_stacked(False)
 
-    @staticmethod
-    def _arrow(opened: bool) -> str:
-        return "▾" if opened else ("◂" if is_rtl() else "▸")
+    # -- the columns --
+
+    def set_stacked(self, stacked: bool):
+        if stacked == self._stacked:
+            return
+        self._stacked = stacked
+        g = self._grid
+        _take_all(g)
+        _set_columns(g, stacked, self._time_w)
+        indent = ScreenScale.h(30) + ScreenScale.w(10)
+        self._rec.set_inline(stacked, indent)
+        self._who.set_inline(stacked, indent)
+        if stacked:
+            g.addWidget(self._act, 0, 0)
+            g.addWidget(self._when, 0, 1)
+            g.addWidget(self._chev, 0, 2)
+            g.addWidget(self._rec, 1, 0, 1, 3)
+            g.addWidget(self._who, 2, 0, 1, 3)
+        else:
+            for col, w in enumerate((self._act, self._rec, self._who, self._when, self._chev)):
+                g.addWidget(w, 0, col)
+        g.invalidate()
+
+    # -- painting: the line on top, the red edge of a failed action, hover / open --
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        if self._opened:
+            p.fillRect(self.rect(), QColor("#F4F9FF"))
+        elif self._hover:
+            p.fillRect(self.rect(), QColor("#F8FBFF"))
+        if self._line:
+            p.fillRect(0, 0, self.width(), 1, QColor(_ROW_LINE))
+        if self._failed:
+            edge = ScreenScale.w(3)
+            p.fillRect(self.width() - edge if is_rtl() else 0, 0, edge, self.height(), QColor("#D92D20"))
+
+    def enterEvent(self, ev):
+        self._hover = self._chev.hover = True
+        self.update()
+        self._chev.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        self._hover = self._chev.hover = False
+        self.update()
+        self._chev.update()
+        super().leaveEvent(ev)
 
     def _clicked(self, ev):
         if ev.button() == Qt.LeftButton:
@@ -408,7 +918,9 @@ class LogCard(QFrame):
 
     def toggle(self):
         self._opened = not self._opened
-        self._chev.setText(self._arrow(self._opened))
+        self._chev.opened = self._opened
+        self._chev.update()
+        self.update()
         if self._opened:
             self._details = self._build_details()
             self._body.addWidget(self._details)
@@ -425,18 +937,14 @@ class LogCard(QFrame):
         log = self.log
         box = QWidget()
         v = QVBoxLayout(box)
-        v.setContentsMargins(0, ScreenScale.h(10), 0, ScreenScale.h(2))
+        v.setContentsMargins(self._pad, ScreenScale.h(2), self._pad, ScreenScale.h(18))
         v.setSpacing(ScreenScale.h(12))
-        rule = QFrame()
-        rule.setFixedHeight(1)
-        rule.setStyleSheet("background: #EDF2F7; border: none;")
-        v.addWidget(rule)
         text = summary(log)
         if text:
-            v.addWidget(label(line(text), BODY, color="#475569"))
+            v.addWidget(label(line(text), BODY, color=TEXT))
 
         cells = QWidget()
-        grid = FlowLayout(cells, ScreenScale.w(12), ScreenScale.h(10))
+        grid = FlowLayout(cells, ScreenScale.w(8), ScreenScale.h(8))
         number = log.get("auditLogNumber")
         if number is not None:
             grid.addWidget(self._cell(tr("audit_log.detail.number"), ltr(f"#{number}")))
@@ -453,18 +961,12 @@ class LogCard(QFrame):
         if log.get("sourceApplication"):
             grid.addWidget(self._cell(tr("audit_log.detail.source"), log["sourceApplication"]))
         if log.get("correlationId"):
-            grid.addWidget(self._cell(tr("audit_log.detail.correlation"), ltr(str(log["correlationId"])), wide=True))
+            grid.addWidget(self._cell(tr("audit_log.detail.correlation"), ltr(str(log["correlationId"]))))
+        if log.get("isSecuritySensitive"):
+            grid.addWidget(_badge(tr("audit_log.detail.sensitive"), "red"))
+        if log.get("requiresLegalRetention"):
+            grid.addWidget(_badge(tr("audit_log.detail.legal"), "purple"))
         v.addWidget(cells)
-
-        tags = [t for t, on in ((_badge(tr("audit_log.detail.sensitive"), "red"), log.get("isSecuritySensitive")),
-                                (_badge(tr("audit_log.detail.legal"), "purple"), log.get("requiresLegalRetention"))) if on]
-        if tags:
-            row = QHBoxLayout()
-            row.setSpacing(ScreenScale.w(8))
-            for t in tags:
-                row.addWidget(t)
-            row.addStretch(1)
-            v.addLayout(row)
 
         if log.get("entityType") == "ImportPackage" and log.get("entityId"):
             self._package_row = QHBoxLayout()
@@ -481,14 +983,13 @@ class LogCard(QFrame):
 
         lines = change_lines(log)
         if lines:
-            v.addWidget(label(tr("audit_log.detail.changes"), BODY, FontManager.WEIGHT_BOLD, TITLE))
             v.addWidget(self._changes(lines))
 
         reason = change_reason(log)
         if reason:
             v.addWidget(label(tr("audit_log.detail.reason"), BODY, FontManager.WEIGHT_BOLD, TITLE))
             r = label(reason, BODY, color=TEXT)
-            r.setStyleSheet(f"color: {TEXT}; background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px;"
+            r.setStyleSheet(f"color: {TEXT}; background: #FFFFFF; border: 1px solid #E2EAF4; border-radius: 10px;"
                             f" padding: {ScreenScale.h(8)}px {ScreenScale.w(12)}px;")
             v.addWidget(r)
 
@@ -507,7 +1008,7 @@ class LogCard(QFrame):
             v.addWidget(err)
 
         actions = QHBoxLayout()
-        actions.setSpacing(ScreenScale.w(10))
+        actions.setSpacing(ScreenScale.w(8))
         self._package_btn = None
         if log.get("entityType") == "ImportPackage" and log.get("entityId"):
             self._package_btn = _button(tr("audit_log.detail.package_details"), False,
@@ -535,18 +1036,20 @@ class LogCard(QFrame):
             self._package_btn.show()
 
     @staticmethod
-    def _cell(caption: str, value: Optional[str], widget: QWidget = None, wide: bool = False) -> QWidget:
-        cell = _MetaCell(ScreenScale.w(420 if wide else 200))
+    def _cell(caption: str, value: Optional[str], widget: QWidget = None) -> QWidget:
+        """A white chip: «caption  value» on one line."""
+        cell = QFrame()
         cell.setObjectName("meta_cell")
-        cell.setStyleSheet("QFrame#meta_cell { background: #F8FAFC; border: 1px solid #EDF2F7; border-radius: 10px; }")
-        c = QVBoxLayout(cell)
-        c.setContentsMargins(ScreenScale.w(12), ScreenScale.h(8), ScreenScale.w(12), ScreenScale.h(8))
-        c.setSpacing(ScreenScale.h(3))
+        cell.setStyleSheet("QFrame#meta_cell { background: #FFFFFF; border: 1px solid #E2EAF4; border-radius: 10px; }")
+        c = QHBoxLayout(cell)
+        c.setContentsMargins(ScreenScale.w(12), ScreenScale.h(6), ScreenScale.w(12), ScreenScale.h(6))
+        c.setSpacing(ScreenScale.w(8))
         c.addWidget(label(caption, SMALL, FontManager.WEIGHT_SEMIBOLD, MUTED, wrap=False))
         if widget is not None:
             c.addWidget(widget)
         else:
             c.addWidget(label(value or "—", BODY, FontManager.WEIGHT_SEMIBOLD, TEXT, wrap=False))
+        cell.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         return cell
 
     @staticmethod
@@ -574,33 +1077,44 @@ class LogCard(QFrame):
 
     @staticmethod
     def _changes(lines) -> QWidget:
+        """الحقل | قبل | ← | بعد."""
         table = QFrame()
         table.setObjectName("changes_table")
-        table.setStyleSheet(f"QFrame#changes_table {{ background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 10px; }}")
+        table.setStyleSheet("QFrame#changes_table { background: #FFFFFF; border: 1px solid #E2EAF4; border-radius: 12px; }")
         g = QGridLayout(table)
         g.setContentsMargins(0, 0, 0, 0)
         g.setSpacing(0)
-        for col, share in enumerate((32, 34, 34)):
+        for col, share in ((0, 34), (1, 30), (3, 36)):
             g.setColumnStretch(col, share)
+        g.setColumnMinimumWidth(2, ScreenScale.w(36))
 
         def cell(lbl, css):
-            lbl.setStyleSheet(f"QLabel {{ {css} padding: {ScreenScale.h(7)}px {ScreenScale.w(10)}px; }}")
+            lbl.setStyleSheet(f"QLabel {{ {css} padding: {ScreenScale.h(9)}px {ScreenScale.w(14)}px; }}")
             lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
             return lbl
 
-        for col, key in enumerate(("field", "old", "new")):
-            g.addWidget(cell(label(tr(f"audit_log.col.{key}"), SMALL, FontManager.WEIGHT_SEMIBOLD, MUTED),
-                             f"color: {MUTED}; background: #F4F8FC; border: none;"), 0, col)
+        head = f"color: {MUTED}; background: #F7FAFE; border: none; border-bottom: 1px solid #E2EAF4;"
+        for col, key in ((0, "field"), (1, "old"), (2, ""), (3, "new")):
+            text = tr(f"audit_log.col.{key}") if key else ""
+            g.addWidget(cell(label(text, SMALL, FontManager.WEIGHT_BOLD, MUTED), head), 0, col)
+        arrow = "←" if is_rtl() else "→"
+        mark = "\u200f" if is_rtl() else "\u200e"
         for row, ch in enumerate(lines, start=1):
-            rule = "background: transparent; border: none; border-top: 1px solid #EDF2F7;"
+            rule = "background: transparent; border: none;" + (
+                f" border-top: 1px solid {_ROW_LINE};" if row > 1 else "")
             g.addWidget(cell(label(ch.label, BODY, FontManager.WEIGHT_SEMIBOLD, TITLE), f"color: {TITLE}; {rule}"), row, 0)
             if ch.location_edit:
-                g.addWidget(cell(label(ch.new, BODY, FontManager.WEIGHT_SEMIBOLD, "#15803D"), f"color: #15803D; {rule}"),
-                            row, 1, 1, 2)
+                g.addWidget(cell(label(ch.new, BODY, FontManager.WEIGHT_BOLD, "#15803D"), f"color: #15803D; {rule}"),
+                            row, 1, 1, 3)
                 continue
-            mark = "\u200f" if is_rtl() else "\u200e"
-            g.addWidget(cell(rich(mark + f'<span style="color:#B45309;">{esc(ch.old)}</span>', BODY), rule), row, 1)
-            g.addWidget(cell(rich(mark + f'<span style="color:#15803D; font-weight:600;">{esc(ch.new)}</span>', BODY), rule), row, 2)
+            g.addWidget(cell(rich(mark + f'<span style="color:{MUTED};">{esc(ch.old)}</span>', BODY), rule), row, 1)
+            sign = label(arrow, BODY, color="#A0AEC0", wrap=False)
+            sign.setStyleSheet(f"QLabel {{ color: #A0AEC0; {rule} padding: 0px; }}")
+            sign.setAlignment(Qt.AlignCenter)
+            sign.setMinimumWidth(ScreenScale.w(36))
+            g.addWidget(sign, row, 2)
+            g.addWidget(cell(rich(mark + f'<span style="color:#15803D; font-weight:700;">{esc(ch.new)}</span>', BODY),
+                             rule), row, 3)
         return table
 
 
@@ -642,17 +1156,17 @@ class Pager(QWidget):
         nh = QHBoxLayout(nav)
         nh.setContentsMargins(0, 0, 0, 0)
         nh.setSpacing(ScreenScale.w(4))
-        rtl = is_rtl()
-        arrows = (("»" if rtl else "«", 1, "first"), ("›" if rtl else "‹", page - 1, "prev"))
-        for text, target, key in arrows:
-            nh.addWidget(self._nav(text, target, page > 1, tr(f"audit_log.pager.{key}")))
+        back = is_rtl()      # first / previous point to the start of the line: right in Arabic
+        for double, target, key in ((True, 1, "first"), (False, page - 1, "prev")):
+            nh.addWidget(self._nav("", target, page > 1, tr(f"audit_log.pager.{key}"), icon=_arrow_icon(back, double)))
         for p in self._visible(page, pages):
             if p < 0:
                 nh.addWidget(label("…", BODY, color=MUTED, wrap=False))
             else:
                 nh.addWidget(self._nav(str(p), p, p != page, "", active=p == page))
-        for text, target, key in (("‹" if rtl else "›", page + 1, "next"), ("«" if rtl else "»", pages, "last")):
-            nh.addWidget(self._nav(text, target, page < pages, tr(f"audit_log.pager.{key}")))
+        for double, target, key in ((False, page + 1, "next"), (True, pages, "last")):
+            nh.addWidget(self._nav("", target, page < pages, tr(f"audit_log.pager.{key}"),
+                                   icon=_arrow_icon(not back, double)))
         nav.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self._flow.addWidget(nav)
 
@@ -670,8 +1184,12 @@ class Pager(QWidget):
         out.append(pages)
         return out
 
-    def _nav(self, text: str, target: int, enabled: bool, tip: str, active: bool = False) -> QPushButton:
+    def _nav(self, text: str, target: int, enabled: bool, tip: str, active: bool = False,
+             icon: Optional[QIcon] = None) -> QPushButton:
         btn = QPushButton(text)
+        if icon is not None:
+            btn.setIcon(icon)
+            btn.setIconSize(QSize(ScreenScale.h(16), ScreenScale.h(16)))
         btn.setFixedSize(ScreenScale.h(36), ScreenScale.h(36))
         btn.setCursor(QCursor(Qt.PointingHandCursor))
         btn.setFont(create_font(size=BODY, weight=FontManager.WEIGHT_SEMIBOLD))
@@ -729,10 +1247,7 @@ class ListSection(QWidget):
         v.addWidget(self.bar)
         self.skeleton = Skeleton()
         self.empty = EmptyView()
-        self.rows = QWidget()
-        self.rows_lay = QVBoxLayout(self.rows)
-        self.rows_lay.setContentsMargins(0, 0, 0, 0)
-        self.rows_lay.setSpacing(ScreenScale.h(8))
+        self.rows = LogList(page)
         self.pager = Pager(self.go_page, self.set_size)
         for w in (self.skeleton, self.empty, self.rows, self.pager):
             v.addWidget(w)
@@ -774,7 +1289,7 @@ class ListSection(QWidget):
     def reload(self, to_top: bool = False):
         for key, chip in self._chips.items():
             chip.setChecked(key == self.quick)
-        if not self.rows_lay.count():
+        if self.rows.is_empty():
             self._show(self.skeleton)
         self._page.load_list(self, to_top)
 
@@ -784,10 +1299,8 @@ class ListSection(QWidget):
 
     def show_result(self, data: Dict):
         self.loaded = True
-        _clear(self.rows_lay)
         items = data.get("items") or []
-        for log in items:
-            self.rows_lay.addWidget(LogCard(log, self._page, self.rows))
+        self.rows.set_logs(items)
         if not items:
             key = "security_list" if self.security else "list"
             self.empty.show_state("none", tr(f"audit_log.empty.{key}"), tr(f"audit_log.empty.{key}_msg"))
@@ -798,7 +1311,7 @@ class ListSection(QWidget):
 
     def show_error(self, code: str):
         self.loaded = False
-        _clear(self.rows_lay)
+        self.rows.clear()
         self._page.error_state(self.empty, code, self.reload)
         self._show(self.empty)
 
@@ -942,8 +1455,10 @@ class OverviewSection(QWidget):
         box, v = self._box(title, _link_button(tr("audit_log.view_all"), lambda: self._page.set_section(section)))
         if not logs:
             v.addWidget(self._empty_small(tr(f"audit_log.empty.{empty_key}"), tr(f"audit_log.empty.{empty_key}_msg")))
-        for log in logs:
-            v.addWidget(LogCard(log, self._page, box))
+        if logs:
+            rows = LogList(self._page, grouped=False)
+            rows.set_logs(logs)
+            v.addWidget(rows)
         return box
 
     def _top_users(self, users: List[dict]) -> QWidget:
@@ -1021,10 +1536,7 @@ class EntitySection(QWidget):
         v.setSpacing(ScreenScale.h(10))
         self.skeleton = Skeleton()
         self.empty = EmptyView()
-        self.rows = QWidget()
-        self.rows_lay = QVBoxLayout(self.rows)
-        self.rows_lay.setContentsMargins(0, 0, 0, 0)
-        self.rows_lay.setSpacing(ScreenScale.h(8))
+        self.rows = LogList(page)
         self.footer = label("", SMALL, color=MUTED)
         self.footer.setAlignment(Qt.AlignCenter)
         for w in (self.skeleton, self.empty, self.rows, self.footer):
@@ -1034,20 +1546,19 @@ class EntitySection(QWidget):
 
     def start(self, log: Dict):
         self.log = log
-        _clear(self.rows_lay)
+        self.rows.clear()
         for w in (self.empty, self.rows, self.footer):
             w.hide()
         self.skeleton.show()
 
     def show_result(self, items: List[dict]):
         self.skeleton.hide()
-        _clear(self.rows_lay)
+        self.rows.clear()
         if not items:
             self.empty.show_state("none", tr("audit_log.empty.entity"), tr("audit_log.empty.entity_msg"))
             self.empty.show()
             return
-        for log in items:
-            self.rows_lay.addWidget(LogCard(log, self._page, self.rows))
+        self.rows.set_logs(items)
         self.footer.setText(tr("audit_log.entity_page.count", count=len(items)))
         self.rows.show()
         self.footer.show()
